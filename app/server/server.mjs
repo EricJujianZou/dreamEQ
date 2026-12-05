@@ -1,12 +1,16 @@
 // Dream API: writes tonight's scene and reads the morning report with Claude,
-// and speaks a scene's anchor word for the sleep track.
-// Without ANTHROPIC_API_KEY every AI route answers 503 and the phone uses its
-// on-device fallback. With a key, every AI call needs the passcode header.
+// turns a recorded clip into text with ElevenLabs speech to text, and speaks
+// a scene's anchor word for the sleep track.
+// Without ANTHROPIC_API_KEY the scene and analyze routes answer 503, and
+// without ELEVENLABS_API_KEY the transcribe route answers 503; the phone then
+// uses its on-device fallback. Every keyed call needs the passcode header.
 //
-// Env: ANTHROPIC_API_KEY, DREAM_PASSCODE, DREAM_PORT (8806), DREAM_MODEL
-// (claude-opus-5-5), DREAM_DAILY_CAP (300), DREAM_DATA (word cache folder),
-// DREAM_STATIC (serve ../web at /dream/ for local tests; nginx serves the
-// files in production). Voice settings are in voice.mjs.
+// Env: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PASSCODE, DREAM_PORT
+// (8806), DREAM_MODEL (claude-opus-5-5), DREAM_STT_MODEL (scribe_v3),
+// DREAM_STT_URL (the ElevenLabs endpoint; tests point it at a mock),
+// DREAM_DAILY_CAP (300), DREAM_DATA (word cache folder), DREAM_STATIC (serve
+// ../web at /dream/ for local tests; nginx serves the files in production).
+// Voice settings are in voice.mjs.
 import http from 'node:http';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
 import { timingSafeEqual, createHash } from 'node:crypto';
@@ -23,6 +27,10 @@ const DAILY_CAP = Number(process.env.DREAM_DAILY_CAP || 300);
 const STATIC = process.env.DREAM_STATIC || '';
 const KEY = process.env.ANTHROPIC_API_KEY || '';
 const client = KEY ? new Anthropic() : null;
+const ELEVEN = process.env.ELEVENLABS_API_KEY || '';
+const STT_MODEL = process.env.DREAM_STT_MODEL || 'scribe_v3';
+const STT_URL = process.env.DREAM_STT_URL || 'https://api.elevenlabs.io/v1/speech-to-text';
+const CLIP_LIMIT = 16_000_000; // 2 minutes of phone audio is about 1 to 2 MB
 
 const SCENE_SYSTEM = `You write a scene that one person will picture tonight as they fall asleep, so that it may come back in a dream.
 The scene is built around ONE anchor: a single place, thing or person, such as a mountain, the sea, a house or a named person.
@@ -140,6 +148,38 @@ function readBody(req, limit = 24_000) {
   });
 }
 
+function readRaw(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error('too big'), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+// One recorded clip to text with ElevenLabs. The key stays on this server.
+async function transcribe(audio, contentType) {
+  const type = String(contentType || 'audio/mp4').split(';')[0].trim();
+  const ext = /webm/.test(type) ? 'webm' : /ogg/.test(type) ? 'ogg' : /wav/.test(type) ? 'wav' : /mpeg|mp3/.test(type) ? 'mp3' : 'm4a';
+  const form = new FormData();
+  form.append('model_id', STT_MODEL);
+  form.append('tag_audio_events', 'false');
+  form.append('file', new Blob([audio], { type }), `clip.${ext}`);
+  const r = await fetch(STT_URL, { method: 'POST', headers: { 'xi-api-key': ELEVEN }, body: form, signal: AbortSignal.timeout(90_000) });
+  if (!r.ok) {
+    const detail = (await r.text().catch(() => '')).slice(0, 200);
+    const status = r.status === 401 || r.status === 403 ? 503 : r.status === 429 ? 429 : r.status === 400 || r.status === 422 ? 422 : 502;
+    throw Object.assign(new Error(`stt ${r.status} ${detail}`), { status });
+  }
+  const out = await r.json();
+  return { text: String(out.text || '').trim().slice(0, 8000), language: out.language_code || null, source: 'elevenlabs' };
+}
+
 const clean = (v, max) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, max);
 const tidy = (arr) => [...new Set((arr || []).map((t) => clean(t, 40).toLowerCase()).filter(Boolean))].slice(0, 6);
 
@@ -182,7 +222,16 @@ const server = http.createServer(async (req, res) => {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   try {
     if (url.pathname === '/dream/api/health') {
-      return send(res, 200, { ai: Boolean(client && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+      return send(res, 200, { ai: Boolean(client && PASS), stt: Boolean(ELEVEN && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+    }
+    if (url.pathname === '/dream/api/transcribe') {
+      if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
+      if (!ELEVEN || !PASS) return send(res, 503, { error: 'no_key' });
+      if (!passOk(req.headers['x-dream-pass'])) return send(res, 401, { error: 'passcode' });
+      if (!allowed(ip)) return send(res, 429, { error: 'slow down' });
+      const audio = await readRaw(req, CLIP_LIMIT);
+      if (audio.length < 800) return send(res, 400, { error: 'empty' });
+      return send(res, 200, await transcribe(audio, req.headers['content-type']));
     }
     if (url.pathname === '/dream/api/word') {
       const text = cleanWord(url.searchParams.get('text'));
@@ -223,11 +272,12 @@ const server = http.createServer(async (req, res) => {
     else if (err instanceof Anthropic.AuthenticationError) status = 503;
     else if (err instanceof Anthropic.APIError) status = 502;
     else if (err instanceof SyntaxError) status = 502;
+    else if (err.name === 'TimeoutError') status = 504;
     console.error(new Date().toISOString(), url.pathname, status, err.message);
     send(res, status, { error: status === 503 ? 'no_key' : 'failed' });
   }
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && PASS ? 'on' : 'off'}, model ${MODEL}`);
+  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && PASS ? 'on' : 'off'}, model ${MODEL}, speech to text ${ELEVEN && PASS ? `on (${STT_MODEL})` : 'off'}`);
 });
