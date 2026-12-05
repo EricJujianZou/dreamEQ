@@ -1,7 +1,9 @@
 // End to end check of the three screens in demo speed, at 390 px, in headless
 // Chromium. It starts its own servers: one with no keys (the fallbacks), one
-// with a speech to text key that points at a mock ElevenLabs endpoint.
-// Run: node app/tests/e2e.mjs   (set PLAYWRIGHT to the playwright-core index.mjs)
+// with a speech to text key that points at a mock ElevenLabs endpoint, one to
+// test the limits (per address and per day) and one with the passcode switch on.
+// Run: node app/tests/e2e.mjs   (set PLAYWRIGHT to the playwright-core index.mjs;
+// set DREAM_E2E_PORT to move the five ports, 8827 to 8831 by default)
 // It takes no screenshots. Widths are measured with scrollWidth.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -18,9 +20,12 @@ const APP = path.resolve(HERE, '..');
 const PW = process.env.PLAYWRIGHT || '/home/ubuntu/projects/dino-siege/node_modules/playwright-core/index.mjs';
 const { chromium } = await import(PW);
 
-const PORT_A = 8827; // speech to text key, mock ElevenLabs
-const PORT_B = 8828; // no keys
-const PORT_MOCK = 8829;
+const BASE = Number(process.env.DREAM_E2E_PORT || 8827);
+const PORT_A = BASE; // speech to text key, mock ElevenLabs
+const PORT_B = BASE + 1; // no keys
+const PORT_MOCK = BASE + 2;
+const PORT_C = BASE + 3; // keys, for the limits; no call reaches a provider
+const PORT_D = BASE + 4; // keys, DREAM_REQUIRE_PASS=1
 const PASS = 'testpass';
 const MOCK_TEXT = 'I was on the beach and my sister was there';
 const ANY_FORM = 'Any form counts: a picture, a sound, a feeling, or you just knew.';
@@ -70,6 +75,7 @@ await new Promise((r) => mock.listen(PORT_MOCK, '127.0.0.1', r));
 // ---------- the app servers ----------
 const data = await mkdtemp(path.join(os.tmpdir(), 'dream-e2e-'));
 const procs = [];
+process.on('exit', () => procs.forEach((p) => p.kill()));
 function startServer(port, extra) {
   const env = { ...process.env, ANTHROPIC_API_KEY: '', ELEVENLABS_API_KEY: '', OPENAI_API_KEY: '', DREAM_PASSCODE: '', DREAM_PORT: String(port), DREAM_STATIC: path.join(APP, 'web'), DREAM_DATA: data, ...extra };
   const p = spawn(process.execPath, [path.join(APP, 'server/server.mjs')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -78,15 +84,24 @@ function startServer(port, extra) {
   p.stderr.on('data', (d) => { log += d; });
   p.log = () => log;
   procs.push(p);
-  return until(async () => (await fetch(`http://127.0.0.1:${port}/dream/api/health`).then((r) => r.ok).catch(() => false)), 10000, `server ${port}`);
+  // A server that exits (EADDRINUSE) must not let the check talk to another run's server.
+  return until(async () => {
+    if (p.exitCode !== null) throw new Error(`server ${port} exited: ${log.slice(-200)}`);
+    return fetch(`http://127.0.0.1:${port}/dream/api/health`).then((r) => r.ok).catch(() => false);
+  }, 10000, `server ${port}`);
 }
-await startServer(PORT_A, {
-  ELEVENLABS_API_KEY: 'test-key', DREAM_PASSCODE: PASS, DREAM_STT_URL: `http://127.0.0.1:${PORT_MOCK}/v1/speech-to-text`,
+const KEYS = {
+  ELEVENLABS_API_KEY: 'test-key', DREAM_STT_URL: `http://127.0.0.1:${PORT_MOCK}/v1/speech-to-text`,
   OPENAI_API_KEY: 'test-openai', DREAM_IMAGE_URL: `http://127.0.0.1:${PORT_MOCK}/v1/images/generations`,
-});
+};
+await startServer(PORT_A, KEYS);
 await startServer(PORT_B, {});
+await startServer(PORT_C, KEYS);
+await startServer(PORT_D, { ...KEYS, DREAM_REQUIRE_PASS: '1', DREAM_PASSCODE: PASS });
 const A = `http://127.0.0.1:${PORT_A}/dream/`;
 const B = `http://127.0.0.1:${PORT_B}/dream/`;
+const C = `http://127.0.0.1:${PORT_C}/dream/`;
+const D = `http://127.0.0.1:${PORT_D}/dream/`;
 
 const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
 let failed = null;
@@ -120,25 +135,67 @@ try {
     assert.equal(res.status, 503, `${r} without key`);
   }
   assert.equal((await fetch(`${B}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(2000) })).status, 503, 'transcribe without key');
-  assert.equal((await fetch(`${A}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(2000) })).status, 401, 'transcribe without passcode');
+  // No passcode by default: a call with no header passes the gate (a tiny clip is
+  // refused as empty, so nothing reaches the mock), and a stale passcode is ignored.
+  assert.equal((await fetch(`${A}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(100) })).status, 400, 'transcribe with no passcode passes the gate');
+  assert.equal((await fetch(`${A}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm', 'x-dream-pass': 'old-pass' }, body: Buffer.alloc(100) })).status, 400, 'an old passcode is ignored');
   const picBody = JSON.stringify({ text: MOCK_TEXT });
-  assert.equal((await fetch(`${B}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dream-pass': PASS }, body: picBody })).status, 503, 'picture without key');
-  assert.equal((await fetch(`${A}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: picBody })).status, 401, 'picture without passcode');
-  assert.equal((await fetch(`${A}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dream-pass': PASS }, body: '{"text":"  "}' })).status, 400, 'picture with no words');
+  assert.equal((await fetch(`${B}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: picBody })).status, 503, 'picture without key');
+  assert.equal((await fetch(`${A}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"text":"  "}' })).status, 400, 'picture with no words, no passcode');
   assert.equal((await fetch(`${A}api/picture`)).status, 405, 'picture is POST only');
   assert.equal(imageCalls.length, 0, 'no call reached OpenAI');
   const hb = await (await fetch(`${B}api/health`)).json();
   assert.deepEqual([hb.ai, hb.stt, hb.pic], [false, false, false]);
-  const ha = await (await fetch(`${A}api/health`, { headers: { 'x-dream-pass': PASS } })).json();
-  assert.deepEqual([ha.ai, ha.stt, ha.pic, ha.pass], [false, true, true, true]);
-  assert.match(procs[0].log(), /pictures on \(gpt-image-2\.6-sunburst\)/, 'server A logs that pictures are on');
+  const ha = await (await fetch(`${A}api/health`)).json();
+  assert.deepEqual([ha.ai, ha.stt, ha.pic, ha.pass, ha.capped], [false, true, true, true, false], 'with no passcode header the features are usable');
+  assert.match(procs[0].log(), /pictures on \(gpt-image-2\.6-sunburst\), passcode off, 100 keyed calls a day, 20 an hour per address/, 'server A logs that pictures are on and the default limits');
   assert.match(procs[1].log(), /pictures off/, 'server B logs that pictures are off');
-  assert.doesNotMatch(procs[0].log() + procs[1].log(), /test-openai|test-key/, 'no key in the logs');
+
+  // The passcode switch: DREAM_REQUIRE_PASS=1 brings back the 401.
+  const tiny = (base, headers = {}) => fetch(`${base}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm', ...headers }, body: Buffer.alloc(100) });
+  assert.equal((await tiny(D)).status, 401, 'with the switch on, no passcode is 401');
+  assert.equal((await tiny(D, { 'x-dream-pass': 'wrong' })).status, 401, 'with the switch on, a wrong passcode is 401');
+  assert.equal((await tiny(D, { 'x-dream-pass': PASS })).status, 400, 'with the switch on, the passcode passes the gate');
+  const hd = await (await fetch(`${D}api/health`)).json();
+  assert.deepEqual([hd.stt, hd.pass], [true, false]);
+  assert.equal((await (await fetch(`${D}api/health`, { headers: { 'x-dream-pass': PASS } })).json()).pass, true);
+  step('keyed routes need no passcode by default; DREAM_REQUIRE_PASS=1 brings back the 401');
+
+  // Per address: 20 keyed calls an hour, 5 of them pictures. The address comes
+  // from X-Forwarded-For, as nginx sets it. A refused call does not count.
+  const from = (ip) => ({ 'x-forwarded-for': ip });
+  for (let i = 0; i < 20; i++) assert.equal((await tiny(C, from('10.0.0.1'))).status, 400, `call ${i + 1} from one address`);
+  const r21 = await tiny(C, from('10.0.0.1'));
+  assert.equal(r21.status, 429, 'call 21 in an hour from one address');
+  assert.match((await r21.json()).message, /20 an hour/);
+  assert.equal((await tiny(C, from('10.0.0.2'))).status, 400, 'another address is not limited');
+  const blankPic = (ip) => fetch(`${C}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json', ...from(ip) }, body: '{"text":" "}' });
+  for (let i = 0; i < 5; i++) assert.equal((await blankPic('10.0.0.3')).status, 400, `picture ${i + 1} from one address`);
+  const p6 = await blankPic('10.0.0.3');
+  assert.equal(p6.status, 429, 'picture 6 in an hour from one address');
+  assert.match((await p6.json()).message, /5 an hour/);
+  assert.equal((await tiny(C, from('10.0.0.3'))).status, 400, 'the same address can still transcribe');
+  // Daily cap: 100 keyed calls for all visitors. 27 are used above.
+  for (let i = 0; i < 72; i++) assert.equal((await tiny(C, from(`10.0.1.${i}`))).status, 400, `call ${28 + i} of the day`);
+  const h99 = await (await fetch(`${C}api/health`)).json();
+  assert.deepEqual([h99.stt, h99.pic, h99.capped], [true, true, false], 'still open after 99 calls');
+  assert.equal((await tiny(C, from('10.0.1.200'))).status, 400, 'call 100 of the day');
+  const over = await tiny(C, from('10.0.2.1'));
+  assert.equal(over.status, 503, 'call 101 of the day');
+  const overBody = await over.json();
+  assert.equal(overBody.error, 'daily_cap');
+  assert.match(overBody.message, /100 calls for today/);
+  assert.equal((await blankPic('10.0.2.2')).status, 503, 'pictures stop at the cap too');
+  const hc = await (await fetch(`${C}api/health`)).json();
+  assert.deepEqual([hc.stt, hc.pic, hc.capped], [false, false, true], 'at the cap the health route reports the features as off');
+  assert.equal(imageCalls.length + mockCalls.length, 0, 'no limit test reached a provider');
+  assert.doesNotMatch(procs.map((p) => p.log()).join(''), /test-openai|test-key/, 'no key in the logs');
+  step('per address: 20 keyed calls and 5 pictures an hour, then 429; for all visitors: 100 a day, then 503 daily_cap and the health route reports the features off');
   const word = await fetch(`${B}api/word?text=${encodeURIComponent('the sea')}`);
   assert.equal(word.status, 200);
   assert.equal(word.headers.get('content-type'), 'audio/wav');
   assert.equal(Buffer.from(await word.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
-  step('scene, analyze, transcribe and picture answer 503 with no key and 401 with no passcode; the word endpoint returns a WAV; the start log says if pictures are on');
+  step('scene, analyze, transcribe and picture answer 503 with no key; the word endpoint returns a WAV; the start log says if pictures are on');
 
   // ---------- Part 1: no keys, the phone fallbacks ----------
   const ctx = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
@@ -363,12 +420,14 @@ try {
   const p2 = await ctx2.newPage();
   p2.on('pageerror', (e) => errors.push(e.message));
   const store2 = () => p2.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')));
-  await p2.goto(`${A}#k=${PASS}`);
+  // An old passcode link from before saves a passcode the server no longer needs: nothing breaks.
+  await p2.goto(`${A}#k=old-pass`);
   await p2.waitForLoadState('networkidle');
-  assert.equal((await store2()).settings.pass, PASS);
+  assert.equal((await store2()).settings.pass, 'old-pass');
   assert.equal(new URL(p2.url()).hash, '', 'the passcode leaves the address bar');
   await p2.locator('#open-settings').click();
   await until(async () => (await p2.locator('#stt-status').textContent()) === 'ElevenLabs', 5000, 'ElevenLabs status');
+  assert.equal(await p2.locator('#pass').count(), 0, 'Settings does not ask for a passcode');
   await p2.locator('#demo').check({ force: true });
   await p2.locator('[data-act="close-sheet"]').click();
   await p2.locator('[data-act="pick"][data-id="preset:forest"]').click();
@@ -448,6 +507,29 @@ try {
   await until(() => picShown('.entry img.dream-pic'), 5000, 'the picture again');
   assert.equal(imageCalls.length, 1, 'switching cards makes no new picture');
   step(`a tap on Make a picture sends only the dream text and a style line to OpenAI (mock), shows the picture, keeps it on the phone after a reload, and "Show my words instead" swaps it for a quote`);
+
+  // ---------- the daily cap, as the phone sees it ----------
+  // The server answers as it does at the cap (see the limit test on server C).
+  await p2.route('**/api/health', (r) => r.fulfill({ contentType: 'application/json', body: JSON.stringify({ ai: false, stt: false, pic: false, model: null, pass: true, capped: true }) }));
+  const night = (await store2()).nights.find((n) => n.pic);
+  await p2.evaluate((id) => { const s = JSON.parse(localStorage.getItem('dream.v2')); const n = s.nights.find((x) => x.id === id); delete n.pic; delete n.card; localStorage.setItem('dream.v2', JSON.stringify(s)); }, night.id);
+  await p2.reload();
+  await p2.waitForLoadState('networkidle');
+  await p2.locator('.tab[data-tab="journal"]').click();
+  await p2.locator('#dream-list [data-act="open"]').first().click();
+  await until(() => p2.locator('.entry .btn.pic-limit').count(), 5000, 'the limit state on the picture button');
+  const limitBtn = await p2.evaluate(() => { const b = document.querySelector('.entry .btn.pic-limit'); return { text: b.textContent.trim(), disabled: b.disabled, over: b.scrollWidth > b.clientWidth, h: Math.round(b.getBoundingClientRect().height) }; });
+  assert.deepEqual([limitBtn.text, limitBtn.disabled], ['Limit reached today', true]);
+  assert.ok(!limitBtn.over && limitBtn.h <= 52, `the limit button fits on one line at 390px: ${JSON.stringify(limitBtn)}`);
+  assert.equal(await p2.locator('.entry [data-act="pic-make"]').count(), 0, 'no Make a picture button at the cap');
+  await measure2('Journal entry at the daily cap');
+  await p2.locator('#open-settings').click();
+  await until(async () => (await p2.locator('#pic-status').textContent()) === 'Limit reached today', 5000, 'the pictures status at the cap');
+  assert.notEqual(await p2.locator('#stt-status').textContent(), 'ElevenLabs', 'transcription falls back at the cap');
+  assert.equal(await p2.locator('#pass').count(), 0, 'Settings does not ask for a passcode at the cap');
+  await p2.locator('[data-act="close-sheet"]').click();
+  await p2.unrouteAll();
+  step(`at the daily cap the picture button says "Limit reached today" (fits at 390px), Settings shows the fallback transcription, and nothing asks for a passcode`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx2.close();
 } catch (err) {
