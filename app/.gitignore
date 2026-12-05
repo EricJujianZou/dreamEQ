@@ -1,2 +1,7 @@
 node_modules/
 .taste-skill/
+# Keys live only in /home/ubuntu/data/dream/secrets.env, outside the repo.
+.env
+.env.*
+*.env
+secrets*
