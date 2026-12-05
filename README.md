@@ -31,7 +31,7 @@ The app uses a clock for the timing. It does not detect sleep or sleep stages. I
 
 - Sleep-EDF Expanded dataset, PhysioNet, ODC-By 1.0: https://physionet.org/content/sleep-edfx/1.0.0/
 - YASA sleep staging, BSD 3-Clause: https://github.com/raphaelvallat/yasa
-- Piper text to speech for the spoken words: https://github.com/rhasspy/piper
+- Spoken word clips: Piper text to speech (https://github.com/rhasspy/piper), voice en_US-libritts_r-medium (speaker 300), trained on LibriTTS-R (Koizumi et al., https://www.openslr.org/141/), CC BY 4.0, https://creativecommons.org/licenses/by/4.0/. The clips were trimmed and resampled to 8 kHz.
 - ElevenLabs Scribe for speech to text, and the OpenAI image API for pictures.
 
 ## License
