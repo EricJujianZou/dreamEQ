@@ -950,7 +950,7 @@ function analysisView(n) {
 }
 function nightRow(n, withEntry) {
   const title = n.anchor || n.title || firstWords(nightText(n), 6);
-  const sub = n.anchor ? (n.answer === NONE ? 'No dream remembered' : n.title) : [...(n.tags?.places || []), ...(n.tags?.people || [])].slice(0, 3).join(', ');
+  const sub = n.anchor ? (n.answer === NONE ? 'No dream remembered' : !n.answer ? 'Not answered' : n.title) :[...(n.tags?.places || []), ...(n.tags?.people || [])].slice(0, 3).join(', ');
   const open = withEntry && ui.openId === n.id;
   return `<li data-night="${n.id}">
     <button class="list-row" data-act="open" data-id="${n.id}" aria-expanded="${open}">
@@ -986,10 +986,19 @@ function entryView(n) {
     ${n.answer !== NONE || n.scene ? `<button class="btn second" data-act="again" data-id="${n.id}" style="margin-top:16px">${icon('again', 'ic sm')} Dream this again</button>` : ''}
   </div>`;
 }
+// A night closed with the close button, or left for 20 hours, has no answer
+// yet. It stays in the list so the question can still be answered there.
+const inJournal = (n) => hasContent(n) || Boolean(n.sleptAt && n !== currentNight());
 function renderJournal() {
   const el = $('#journal');
-  const all = store.nights.filter(hasContent);
-  if (!all.length) { el.innerHTML = ''; return; }
+  const all = store.nights.filter(inJournal);
+  if (!all.length) {
+    el.innerHTML = `<div class="stack journal-empty" id="journal-empty">
+      <p>Your nights show here after you answer the morning question.</p>
+      <button class="btn second" data-act="to-tonight">${icon('moon', 'ic sm')} Pick tonight's scene</button>
+    </div>`;
+    return;
+  }
   const kept = all.filter((n) => n.answer !== NONE);
   const blank = all.filter((n) => n.answer === NONE);
   const { nights, hitRate, recurring } = journalStats(all);
@@ -1105,6 +1114,7 @@ document.addEventListener('click', (e) => {
     case 'clip-play': playClip(id); break;
     case 'clip-retry': retryClip(b.dataset.night, id); break;
     case 'open': openNight(id); break;
+    case 'to-tonight': go('tonight'); break;
     case 'again': dreamAgain(id); break;
     case 'pic-make': makePicture(id); break;
     case 'card': showCard(id, b.dataset.v); break;
