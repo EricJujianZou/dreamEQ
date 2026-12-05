@@ -13,8 +13,12 @@ What it does:
    - live-style: for each 30-second period the model sees only the recording up to the end of
      that period, the way a headband would during the night. The page shows these stages.
    - whole-night: one run over the full night, the way YASA is normally used. Kept for reference.
-4. Compares both with the human scorer, applies the cue rule to the live-style stages, applies
-   the clock-only schedule of the phone app, and writes a small JSON file with a display trace.
+4. Compares both with the human scorer, applies the cue rule to the live-style stages, and
+   applies two clock-only schedules, scored apart:
+   - app: the cues the phone app plays today (app/web/sound.js cueTimes and SLEEP, with the
+     default delay in app/web/app.js).
+   - late: a second clock window 5 to 6 hours in. The app does not have it. It is a proposal only.
+5. Writes a small JSON file with a display trace and the source, licence and citation of the data.
 """
 import argparse
 import base64
@@ -48,8 +52,26 @@ WARMUP_EPOCHS = 10  # the first 5 minutes are read as one block; YASA needs a fe
 STABLE_EPOCHS = 4  # first cue after 2 minutes of model REM
 REPEAT_EPOCHS = 6  # then one cue every 3 minutes while the model still says REM
 
-CLOCK_WINDOWS_MIN = [(15, 45), (300, 360)]  # phone app: 15 min after lights out, then 5 to 6 h in
-CLOCK_SPACING_MIN = 3  # phone app plays a cue about every 3 minutes inside a window
+# The phone app today (app/web/sound.js cueTimes, SLEEP; app/web/app.js delayMin): after a delay the
+# user sets from the Start sleep tap (15 min by default), one cue every 3 minutes for 30 minutes,
+# so 10 cues. Here the delay counts from lights out.
+APP_DELAY_MIN = 15
+APP_SPACING_MIN = 3
+APP_WINDOW_MIN = 30
+# Not in the app: a second clock window 5 to 6 hours after lights out, aimed at the long REM dreams
+# of late night (research/15-when-dreams-happen.md). It gets its own count, apart from the app.
+LATE_WINDOW_MIN = (300, 360)
+LATE_SPACING_MIN = 3
+
+SOURCE = {
+    'data': 'Sleep-EDF Database Expanded 1.0.0, PhysioNet, recording SC4001',
+    'url': 'https://physionet.org/content/sleep-edfx/1.0.0/',
+    'licence': 'Open Data Commons Attribution License 1.0',
+    'licenceUrl': 'https://opendatacommons.org/licenses/by/1-0/',
+    'cite': ('B Kemp, AH Zwinderman, B Tuk, HAC Kamphuisen, JJL Oberyé. Analysis of a sleep-dependent '
+             'neuronal feedback loop: the slow-wave microcontinuity of the EEG. IEEE-BME 47(9):1185-1194 '
+             '(2000). https://ieeexplore.ieee.org/document/867928/'),
+}
 
 TRACE_BINS_PER_S = 2  # min and max of the display trace for every half second
 XLS_URL = 'https://physionet.org/files/sleep-edfx/1.0.0/SC-subjects.xls'
@@ -120,21 +142,19 @@ def eeg_cues(model, human):
     return cues
 
 
-def clock_cues(human):
+def clock_cues(human, start, end, spacing):
+    """One cue every `spacing` minutes from `start` up to (not at) `end`, in minutes after lights out."""
     cues = []
-    for start, end in CLOCK_WINDOWS_MIN:
-        for minute in range(start, end, CLOCK_SPACING_MIN):
-            t = minute * 60
-            k = t // EPOCH_S
-            if k < len(human):
-                cues.append({'t': t, 'rem': bool(human[k] == 'R')})
-    windows = []
-    for start, end in CLOCK_WINDOWS_MIN:
-        ks = range(start * 60 // EPOCH_S, min(end * 60 // EPOCH_S, len(human)))
-        windows.append({'start': start * 60, 'end': end * 60,
-                        'remMin': sum(human[k] == 'R' for k in ks) * EPOCH_S / 60,
-                        'min': len(ks) * EPOCH_S / 60})
-    return cues, windows
+    for minute in range(start, end, spacing):
+        t = minute * 60
+        k = t // EPOCH_S
+        if k < len(human):
+            cues.append({'t': t, 'rem': bool(human[k] == 'R')})
+    ks = range(start * 60 // EPOCH_S, min(end * 60 // EPOCH_S, len(human)))
+    window = {'start': start * 60, 'end': end * 60,
+              'remMin': sum(human[k] == 'R' for k in ks) * EPOCH_S / 60,
+              'min': len(ks) * EPOCH_S / 60}
+    return {'cues': cues, 'window': window}
 
 
 def trace(eeg_volts):
@@ -187,21 +207,25 @@ def main():
     live = live_style(n, args.workers)
     whole = np.array(stage_prefix(n))
     cues = eeg_cues(live, human)
-    ccues, windows = clock_cues(human)
+    app = clock_cues(human, APP_DELAY_MIN, APP_DELAY_MIN + APP_WINDOW_MIN, APP_SPACING_MIN)
+    late = clock_cues(human, *LATE_WINDOW_MIN, LATE_SPACING_MIN)
 
     stats = {'live': agreement(live, human), 'wholeNight': agreement(whole, human),
              'eegCues': len(cues), 'eegCuesInRem': sum(c['rem'] for c in cues),
-             'clockCues': len(ccues), 'clockCuesInRem': sum(c['rem'] for c in ccues),
+             'appClockCues': len(app['cues']), 'appClockCuesInRem': sum(c['rem'] for c in app['cues']),
+             'lateClockCues': len(late['cues']), 'lateClockCuesInRem': sum(c['rem'] for c in late['cues']),
              'humanRemMin': float(np.sum(human == 'R') * EPOCH_S / 60)}
     out = {
         'night': {'recording': 'SC4001', 'lightsOff': off.strftime('%H:%M'),
                   'periodS': EPOCH_S, 'periods': n, 'channel': 'Fpz-Cz'},
         'rule': {'stableMin': STABLE_EPOCHS * EPOCH_S / 60, 'repeatMin': REPEAT_EPOCHS * EPOCH_S / 60,
-                 'clockWindowsMin': CLOCK_WINDOWS_MIN, 'clockSpacingMin': CLOCK_SPACING_MIN},
+                 'appClock': {'delayMin': APP_DELAY_MIN, 'spacingMin': APP_SPACING_MIN, 'windowMin': APP_WINDOW_MIN},
+                 'lateClock': {'windowMin': list(LATE_WINDOW_MIN), 'spacingMin': LATE_SPACING_MIN, 'inApp': False}},
         'model': ''.join(live), 'modelWholeNight': ''.join(whole), 'human': ''.join(human),
-        'cues': cues, 'clock': {'cues': ccues, 'windows': windows},
+        'cues': cues, 'clock': {'app': app, 'late': late},
         'stats': stats, 'trace': trace(DATA[0]),
         'versions': {'yasa': yasa.__version__, 'mne': mne.__version__},
+        'source': SOURCE,
     }
     with open(args.out, 'w') as f:
         json.dump(out, f, separators=(',', ':'))
