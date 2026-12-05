@@ -352,14 +352,34 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   await page.locator('[data-act="pick"][data-id="preset:mountain"]').click();
   await page.locator('[data-act="start"]').click();
-  await page.reload();
-  await page.waitForLoadState('networkidle');
-  assert.ok(await sv.isVisible(), 'reopening during a night shows the sleep screen');
-  assert.equal(await state(), 'off');
+  await sleep(1500);
+  // F2: reopening puts the rebuilt track where the night clock says, it does
+  // not start the cues again from the first one.
+  const track1 = () => page.evaluate(() => { const a = document.querySelector('#sleep-audio'); return { at: a.currentTime, paused: a.paused, now: Date.now() }; });
+  const reopenAt = async (ago, what) => {
+    if (ago !== null) await page.evaluate((ms) => { const s = JSON.parse(localStorage.getItem('dream.v2')); s.nights[0].t0 = Date.now() - ms; localStorage.setItem('dream.v2', JSON.stringify(s)); }, ago);
+    const t0 = (await store()).nights[0].t0;
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    assert.ok(await sv.isVisible(), `${what}: reopening during a night shows the sleep screen`);
+    await until(async () => (await state()) === 'done' || !(await track1()).paused, 5000, `${what}: the track to play again`);
+    const t = await track1();
+    return { at: t.at, want: (t.now - t0) / 1000 };
+  };
+  const r1 = await reopenAt(null, 'just after Start');
+  assert.ok(Math.abs(r1.at - r1.want) < 0.75, `just after Start: the track is at ${r1.at.toFixed(2)} s, the night clock says ${r1.want.toFixed(2)} s`);
+  assert.equal(await state(), 'wait', 'before the first cue it still waits');
+  const r2 = await reopenAt(times[0] * 1000 + 6000, 'in the cues');
+  assert.ok(Math.abs(r2.at - r2.want) < 0.75, `in the cues: the track is at ${r2.at.toFixed(2)} s, the night clock says ${r2.want.toFixed(2)} s`);
+  assert.equal(await state(), 'cues');
+  await reopenAt(3600 * 1000, 'after the end');
+  assert.equal(await state(), 'done', 'past the end of the track the cues count as finished');
+  assert.deepEqual(await playing(), [], 'nothing plays late');
   assert.equal(await sv.locator('.ask-q').textContent(), 'Did the mountain show up?');
   await page.locator('[data-act="cue-now"]').click();
   await until(async () => (await state()) === 'cues', 5000, 'cues after a reload');
-  assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'Play cue now rebuilds the track after a reload');
+  assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'Play cue now plays the rebuilt track');
+  step(`reopening during a night puts the track on the night clock (${r1.at.toFixed(1)} s before the first cue, ${r2.at.toFixed(1)} s in the cues), and past the end shows "Cues finished"`);
   await record('#sleep-view .nv-rec');
   await until(async () => (await page.locator('.nv-dots i').count()) === 1, 8000, 'the second fragment');
   await page.locator('[data-act="answer"][data-v="partly"]').click();
@@ -721,8 +741,21 @@ try {
     await p3.locator('.nv-anchor').click();
     await caughtUp(before, `a pause as the microphone closed (${mode})`);
   }
+  // 7. iOS closed the tab in the night (F2): reopening is not a tap, so the
+  // play is refused; the next tap resumes on the night clock.
+  const t0 = (await p3.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')))).nights[0].t0;
+  await p3.reload();
+  await p3.waitForLoadState('networkidle');
+  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after reopening');
+  assert.deepEqual(await playing3(), [], 'nothing plays before the tap');
+  await sleep(500);
+  await p3.locator('.nv-anchor').click();
+  await until(async () => !(await track3()).paused, 3000, 'the track after the tap');
+  const t7 = await track3();
+  const want7 = (t7.now - t0) / 1000;
+  assert.ok(Math.abs(t7.at - want7) < 0.75, `after reopening: track at ${t7.at.toFixed(2)} s, the night clock says ${want7.toFixed(2)} s`);
   assert.equal(await p3.evaluate(() => window.__nudges), 0, 'nothing vibrates or notifies');
-  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes`);
+  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes; after a reopen the tap resumes on the night clock (${t7.at.toFixed(1)} s)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx3.close();
 

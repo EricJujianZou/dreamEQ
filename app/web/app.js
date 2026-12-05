@@ -151,6 +151,7 @@ function loadWord(sc) {
       const w = prepareWord(samples, rate);
       if (!w) throw new Error('silent');
       words.set(sc.id, w);
+      if (store.selected === sc.id) schedulePrebuild();
       return w;
     } catch {
       words.delete(sc.id);
@@ -386,18 +387,81 @@ function stopRehearsal() {
 // nothing depends on timers while the phone is locked.
 const sleepAudio = $('#sleep-audio');
 let sleep = null;
+// Pauses the app makes itself when it stops a track. Their pause events come
+// later, so the listener skips that many and a new night never shows a false
+// "Paused".
+let ownPauses = 0;
+
+// The WAV for the picked scene is built after the pick, so the Start tap only
+// plays it. A track with other settings is built in the tap as before.
+let built = null; // { key, t, url }
+const trackKey = (seed, demo, delayMin, word) => `${seed}|${demo ? 1 : 0}|${demo ? 0 : delayMin}|${word ? word.length : 0}`;
+function takeTrack(seed, demo, delayMin, word) {
+  const key = trackKey(seed, demo, delayMin, word);
+  if (built && built.key === key) { const b = built; built = null; return b; }
+  const t = sleepTrack(seed, { demo, delayMin, word });
+  return { key, t, url: wavUrl(t) };
+}
+let prebuildTimer = 0;
+function schedulePrebuild() {
+  clearTimeout(prebuildTimer);
+  prebuildTimer = setTimeout(() => {
+    const sc = selectedScene();
+    if (!sc || sleep || ui.nightView) return;
+    const s = store.settings;
+    const key = trackKey(sc.seed, s.demo, s.delayMin, wordFor(sc));
+    if (built?.key === key) return;
+    if (built) URL.revokeObjectURL(built.url);
+    built = null;
+    built = takeTrack(sc.seed, Boolean(s.demo), s.delayMin, wordFor(sc));
+  }, 400);
+}
+
 // The track is rebuilt from the night's own seed and settings, so a reload or
-// "Play cue now" gets the same file with the same cue times.
-function loadTrack(n) {
-  stopSleep();
+// "Play cue now" gets the same file with the same cue times. A night that had
+// the spoken word waits for it (loadWord), so the rebuilt cues do not move.
+async function trackWord(n) {
   const sc = sceneById(n.sceneId);
-  const word = n.word && sc ? wordFor(sc) : null;
-  const t = sleepTrack(n.seed, { demo: n.demo, delayMin: n.delayMin, word });
+  if (!n.word || !sc) return null;
+  return wordFor(sc) || (await loadWord(sc)) || null;
+}
+function loadTrack(n, word = null) {
+  stopSleep();
+  const b = takeTrack(n.seed, n.demo, n.delayMin, word);
   playbackSession();
-  sleepAudio.src = wavUrl(t);
-  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo: n.demo, done: false, paused: false, stopping: false, hold: null, tap: false };
+  sleepAudio.src = b.url;
+  sleep = { nightId: n.id, starts: b.t.starts, duration: b.t.durationSec, demo: n.demo, done: false, paused: false, stopping: false, hold: null, tap: false };
   if ('mediaSession' in navigator && window.MediaMetadata) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: n.anchor, artist: 'Dream', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+  }
+}
+// The night clock: t0 is the time at which the track was at 0 s. It is set at
+// Start sleep and moved only by "Play cue now". Every resume and every reopen
+// puts the track at (now - t0), so cue times still come from the track.
+const nightT0 = (n) => n.t0 ?? n.sleptAt;
+function setSeek(at) {
+  const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
+  if (sleepAudio.readyState >= 1) seek();
+  else sleepAudio.addEventListener('loadedmetadata', seek, { once: true });
+}
+// Back in the app during a night with no track (a reload, or iOS closed the
+// tab): rebuild it and put it where it would be now. With no tap iOS can
+// refuse the play; the screen then says "Tap to resume cues".
+let rejoining = null;
+async function rejoinNight(n) {
+  if (n.kind !== 'night' || (sleep && sleep.nightId === n.id) || rejoining === n.id) return;
+  rejoining = n.id;
+  try {
+    const word = await trackWord(n);
+    if (currentNight() !== n || ui.nightView !== n.id || (sleep && sleep.nightId === n.id)) return;
+    loadTrack(n, word);
+    const pos = Math.max(0, (Date.now() - nightT0(n)) / 1000);
+    if (pos >= sleep.duration) { sleep.done = true; renderTrack(); return; }
+    sleep.hold = { pos, at: Date.now() };
+    resumeSleep();
+    renderTrack();
+  } finally {
+    rejoining = null;
   }
 }
 function startSleep() {
@@ -407,12 +471,13 @@ function startSleep() {
   stopRehearsal();
   stopPreview();
   const now = Date.now();
+  const word = wordFor(sc);
   const n = {
-    id: uid(), kind: 'night', createdAt: now, sleptAt: now, demo: Boolean(store.settings.demo), delayMin: store.settings.delayMin,
-    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(wordFor(sc)),
+    id: uid(), kind: 'night', createdAt: now, sleptAt: now, t0: now, demo: Boolean(store.settings.demo), delayMin: store.settings.delayMin,
+    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(word),
     answer: null, answeredAt: null, closedAt: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null,
   };
-  loadTrack(n);
+  loadTrack(n, word);
   const playing = sleepAudio.play();
   store.nights.unshift(n);
   const own = store.scenes.find((s) => s.id === sc.id);
@@ -425,20 +490,29 @@ function startSleep() {
 function stopSleep() {
   if (!sleep) return;
   sleep.stopping = true;
+  if (!sleepAudio.paused) ownPauses++;
   freeAudio(sleepAudio);
   sleep = null;
 }
-// Skips the wait: moves the same track to its first cue. No timers.
-function playCueNow() {
+// Skips the wait: moves the same track to its first cue and the night clock
+// with it. No timers.
+async function playCueNow() {
   const n = currentNight();
   if (!n || ui.nightView !== n.id) return;
-  if (!sleep || sleep.nightId !== n.id) loadTrack(n);
+  if (!sleep || sleep.nightId !== n.id) {
+    const sc = sceneById(n.sceneId);
+    const word = n.word && sc ? wordFor(sc) || (await trackWord(n)) : null;
+    if (currentNight() !== n || ui.nightView !== n.id) return;
+    loadTrack(n, word);
+  }
   const at = Math.max(0, sleep.starts[0] - 0.2);
   sleep.done = false;
   sleep.paused = false;
-  const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
-  if (sleepAudio.readyState >= 1) seek();
-  else sleepAudio.addEventListener('loadedmetadata', seek, { once: true });
+  sleep.hold = null;
+  sleep.tap = false;
+  n.t0 = Date.now() - at * 1000;
+  save();
+  setSeek(at);
   if (sleepAudio.paused) sleepAudio.play().catch(() => { if (sleep) { sleep.paused = true; tickNight(); } });
   track('cue-now', { demo: n.demo });
   renderTrack();
@@ -450,7 +524,28 @@ sleepAudio.addEventListener('ended', () => {
   track('sleep-done', { demo: sleep.demo });
   tickNight();
 });
-sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); } });
+sleepAudio.addEventListener('pause', () => {
+  if (ownPauses) { ownPauses--; return; }
+  if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); }
+});
+// A tap on play, on the screen or the lock screen: the track goes to where the
+// night clock says, so a pause does not move the later cues.
+function playNow() {
+  if (!sleep || ui.rec) return;
+  const n = nightById(sleep.nightId);
+  if (!sleep.hold && sleepAudio.paused && n) sleep.hold = { pos: Math.max(0, (Date.now() - nightT0(n)) / 1000), at: Date.now() };
+  if (sleep.hold) resumeSleep();
+  else sleepAudio.play().catch(() => {});
+}
+// Lock-screen controls: a stray touch on the scrubber or the skip buttons
+// does not move the cues.
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch { /* not supported here */ } };
+  set('play', playNow);
+  set('pause', () => sleepAudio.pause());
+  ['seekto', 'seekforward', 'seekbackward', 'previoustrack', 'nexttrack'].forEach((a) => set(a, () => {}));
+}
 sleepAudio.addEventListener('play', () => {
   if (!sleep) return;
   // The event can arrive after that play was already cut short, so it only
@@ -477,7 +572,7 @@ function resumeSleep() {
   if (!sleepAudio.paused) { s.hold = null; return; } // it played on through the recording
   const at = s.hold.pos + (Date.now() - s.hold.at) / 1000;
   if (at >= s.duration) { s.hold = null; s.tap = false; s.done = true; tickNight(); return; }
-  try { sleepAudio.currentTime = at; } catch { /* it plays on from where it stopped */ }
+  setSeek(at); // a track rebuilt on reopen has no length yet, so this can wait for it
   sleepAudio.play().then(
     () => { if (sleep === s) { s.hold = null; s.tap = false; tickNight(); } },
     // Refused, or cut short by a pause before it played. Only a hold that is
@@ -855,6 +950,7 @@ function renderDock() {
   const d = $('#dock');
   const show = ui.tab === 'tonight' && !ui.building && !ui.writing && Boolean(selectedScene());
   d.hidden = !show;
+  if (show) schedulePrebuild();
   document.body.classList.toggle('has-dock', show);
   if (!show) { d.innerHTML = ''; return; }
   d.innerHTML = `<button class="btn second" data-act="rehearse">${icon(ui.rehearsing ? 'stop' : 'play', 'ic sm')}<span>${ui.rehearsing ? 'Stop' : 'Rehearse'}</span></button>
@@ -1113,7 +1209,7 @@ document.addEventListener('click', (e) => {
     case 'night-rec': if (ui.rec) stopRec(); else startRec('night', id); break;
     case 'night-close': closeNight(); break;
     case 'cue-now': playCueNow(); break;
-    case 'sleep-resume': if (sleep?.hold && !ui.rec) resumeSleep(); else sleepAudio.play().catch(() => {}); break;
+    case 'sleep-resume': playNow(); break;
     case 'answer': if (ui.rec && ui.nightView === id) stopRec(); setAnswer(id, b.dataset.v); break;
     case 'note-rec': if (ui.rec) stopRec(); else startRec('note', id || null); break;
     case 'm-save': saveTyped(id); break;
@@ -1131,7 +1227,7 @@ document.addEventListener('click', (e) => {
       $('#delay').textContent = `${store.settings.delayMin} min`;
       break;
     }
-    case 'close-sheet': $('#sheet').hidden = true; break;
+    case 'close-sheet': $('#sheet').hidden = true; schedulePrebuild(); break;
     case 'save-pass': {
       store.settings.pass = $('#pass').value.trim();
       save();
@@ -1176,6 +1272,7 @@ function route() {
   const cur = currentNight();
   if (cur && ui.nightView !== cur.id) showNightView(cur.id);
   else if (!cur && ui.nightView) { stopSleep(); closeNightView(); go(ui.tab); }
+  if (cur && ui.nightView === cur.id && (!sleep || sleep.nightId !== cur.id)) rejoinNight(cur);
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
