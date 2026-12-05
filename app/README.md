@@ -27,8 +27,6 @@ at each cue. The cues run on the clock. The app does not detect sleep.
 
 The API reads `/home/ubuntu/data/dream/secrets.env` (mode 600, not in git):
 
-- `DREAM_PASSCODE`: required for every keyed call (header `x-dream-pass`).
-  Open the app once with `#k=<passcode>` after the URL to save it on the phone.
 - `ANTHROPIC_API_KEY`: optional. Without it, scenes and reports come from
   templates on the phone, labelled as such.
 - `ELEVENLABS_API_KEY`: optional. Without it, the phone's speech recognition
@@ -38,11 +36,38 @@ The API reads `/home/ubuntu/data/dream/secrets.env` (mode 600, not in git):
 - `DREAM_STT_MODEL` (default `scribe_v3`), `DREAM_MODEL` (default
   `claude-opus-5-5`) and `DREAM_IMAGE_MODEL` (default
   `gpt-image-2.6-sunburst`) are optional.
+- `DREAM_DAILY_CAP`: optional. The maximum number of keyed calls in one day
+  (UTC) for all visitors together. The default is 100.
+- `DREAM_REQUIRE_PASS=1` and `DREAM_PASSCODE`: optional, off by default. When
+  the switch is on, each keyed call must send the passcode in the header
+  `x-dream-pass`, or the API answers 401. Open the app once with
+  `#k=<passcode>` after the URL to save the passcode on the phone. When the
+  switch is on and `DREAM_PASSCODE` is empty, the keyed routes stay closed.
 
 After you change the file: `systemctl --user restart dream`
 
 The last line of `journalctl --user -u dream -n 1 -o cat` tells which parts
-are on. When pictures are on, it ends with `pictures on (gpt-image-2.6-sunburst)`.
+are on, whether the passcode is required, and the limits.
+
+## Limits
+
+The keyed routes (`scene`, `analyze`, `transcribe`, `picture`) are open to
+every visitor. No passcode is necessary. These limits protect the keys:
+
+- Each address: 20 keyed calls in one hour. Of these, 5 can be pictures. The
+  next call gets 429 and a plain message.
+- All visitors together: `DREAM_DAILY_CAP` keyed calls in one day (100 by
+  default). The next call gets 503 with `error: "daily_cap"`. The health route
+  then gives `capped: true` and shows the features as off.
+- A refused call does not count. The counters are in memory, so a restart sets
+  them to zero.
+- At the cap, the phone uses its fallbacks, as it does with no key: templates
+  for scenes, the phone's speech recognition for text. The picture button
+  shows "Limit reached today".
+- The API gets the address from `X-Forwarded-For`. nginx sets this header to
+  the real address (`$remote_addr`) and the API listens on 127.0.0.1 only, so a
+  visitor cannot change it.
+- The size limits do not change: 24 KB for a JSON body and 16 MB for a clip.
 
 ## Dream pictures
 
@@ -50,8 +75,9 @@ are on. When pictures are on, it ends with `pictures on (gpt-image-2.6-sunburst)
   that has a voice note transcript.
 - The request to OpenAI holds only a style line and the transcript. It does
   not hold a name, an email, the app name or a user id.
-- The route uses the same passcode and the same daily cap as the other keyed
-  routes. The call stops after 85 seconds, because nginx stops at 90.
+- The route uses the same limits as the other keyed routes, and also a limit
+  of 5 pictures in one hour for each address. The call stops after 85
+  seconds, because nginx stops at 90.
 - The phone keeps the picture in the IndexedDB clip store (id `pic-<night id>`).
   The server does not keep it. The server log gives the size and the token
   count of each picture, not the text.
@@ -71,7 +97,9 @@ apps.ericzou.dev site since 2026-12-05.
 
 It starts its own API with a mock ElevenLabs and a mock OpenAI, runs the three
 screens in demo speed, decodes the track to check the cue times, and checks
-that entries and pictures survive a reload.
+that entries and pictures survive a reload. It also checks the limits and the
+passcode switch. It uses the ports 8827 to 8831. When other runs use these
+ports, set `DREAM_E2E_PORT` to a different first port.
 
 ## Analytics
 
