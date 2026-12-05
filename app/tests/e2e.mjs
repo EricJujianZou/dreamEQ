@@ -2,8 +2,10 @@
 // Chromium. It starts its own servers: one with no keys (the fallbacks), one
 // with a speech to text key that points at a mock ElevenLabs endpoint, one to
 // test the limits (per address and per day) and one with the passcode switch on.
-// Run: node app/tests/e2e.mjs   (set PLAYWRIGHT to the playwright-core index.mjs;
-// set DREAM_E2E_PORT to move the five ports, 8827 to 8831 by default)
+// Run: npm test in app/ (after npm install), or node app/tests/e2e.mjs.
+// Playwright comes from app/node_modules (playwright-core, a dev dependency).
+// Set PLAYWRIGHT to the path of another playwright-core index.mjs to use that
+// one instead. Set DREAM_E2E_PORT to move the five ports (8827 to 8831 by default).
 // It takes no screenshots. Widths are measured with scrollWidth.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -17,8 +19,11 @@ import { PRESETS } from '../web/presets.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(HERE, '..');
-const PW = process.env.PLAYWRIGHT || '/home/ubuntu/projects/dino-siege/node_modules/playwright-core/index.mjs';
-const { chromium } = await import(PW);
+const PW = process.env.PLAYWRIGHT || 'playwright-core';
+const { chromium } = await import(PW).catch((err) => {
+  console.error(`Playwright did not load from ${PW}. Run "npm install" in app/, or set PLAYWRIGHT to the path of playwright-core's index.mjs. Then run "npx playwright-core install chromium" if no browser is installed.`);
+  throw err;
+});
 
 const BASE = Number(process.env.DREAM_E2E_PORT || 8827);
 const PORT_A = BASE; // speech to text key, mock ElevenLabs
