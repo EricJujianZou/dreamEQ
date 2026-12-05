@@ -342,7 +342,9 @@ sleepAudio.addEventListener('ended', () => {
 sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); } });
 sleepAudio.addEventListener('play', () => {
   if (!sleep) return;
-  if (!ui.rec) { sleep.hold = null; sleep.tap = false; }
+  // The event can arrive after that play was already cut short, so it only
+  // counts when the track is still playing.
+  if (!ui.rec && !sleepAudio.paused) { sleep.hold = null; sleep.tap = false; }
   if (sleep.paused) sleep.paused = false;
   tickNight();
 });
@@ -367,7 +369,9 @@ function resumeSleep() {
   try { sleepAudio.currentTime = at; } catch { /* it plays on from where it stopped */ }
   sleepAudio.play().then(
     () => { if (sleep === s) { s.hold = null; s.tap = false; tickNight(); } },
-    () => { if (sleep === s && !s.stopping && sleepAudio.paused) { s.tap = true; tickNight(); } },
+    // Refused, or cut short by a pause before it played. Only a hold that is
+    // still there asks for a tap, so the tap always has somewhere to resume to.
+    () => { if (sleep === s && s.hold && !s.stopping && sleepAudio.paused) { s.tap = true; tickNight(); } },
   );
 }
 

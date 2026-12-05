@@ -371,10 +371,20 @@ try {
       if (window.__denyMic) { await new Promise((r) => setTimeout(r, 300)); throw new DOMException('denied', 'NotAllowedError'); }
       return gum(c);
     };
-    // Optional: the track pauses again when the microphone closes.
-    window.__repause = false;
+    // Speech recognition that ends a set time after stop, so the recorder
+    // finishes closing at a known time.
+    window.__srEndMs = 800;
+    window.SpeechRecognition = class { start() {} stop() { setTimeout(() => this.onend?.(), window.__srEndMs); } abort() { this.stop(); } };
+    // Optional: the track pauses again as the microphone closes, at once
+    // ('now') or 300 ms later, after the resumed track has started ('later').
+    window.__repause = '';
     const stopTrack = MediaStreamTrack.prototype.stop;
-    MediaStreamTrack.prototype.stop = function () { if (window.__repause) document.querySelector('#sleep-audio')?.pause(); return stopTrack.call(this); };
+    MediaStreamTrack.prototype.stop = function () {
+      const a = document.querySelector('#sleep-audio');
+      if (window.__repause === 'now') a.pause();
+      if (window.__repause === 'later') setTimeout(() => a.pause(), 300);
+      return stopTrack.call(this);
+    };
     const st = window.setTimeout;
     window.setTimeout = (fn, ms, ...a) => st(fn, ms === 120000 ? 3000 : ms, ...a);
     window.__nudges = 0;
@@ -474,18 +484,24 @@ try {
   assert.deepEqual(await playing3(), [], 'no late cues');
 
   // 6. Stop by tap, then the track pauses again as the microphone closes.
-  await p3.evaluate(() => { window.__denyMic = false; window.__repause = true; });
+  await p3.evaluate(() => { window.__denyMic = false; });
   await p3.locator('[data-act="cue-now"]').click();
   await until(async () => (await state3()) === 'cues', 3000, 'cues after Play cue now');
-  before = await startRec3();
-  await sleep(1200);
-  await p3.locator(rec3).click();
-  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after the microphone closed');
-  await sleep(500);
-  await p3.locator('.nv-anchor').click();
-  await caughtUp(before, 'a pause as the microphone closed');
+  // 'now' closes the recorder at once, so its second resume runs before the
+  // late 'play' event of the cut-short resume; 'later' closes it after 800 ms.
+  for (const mode of ['now', 'later']) {
+    await p3.evaluate((m) => { window.__repause = m; window.__srEndMs = m === 'now' ? 0 : 800; }, mode);
+    before = await startRec3();
+    await sleep(1200);
+    await p3.locator(rec3).click();
+    await until(async () => (await state3()) === 'tap', 5000, `"Tap to resume cues" after the microphone closed (${mode})`);
+    await p3.evaluate(() => { window.__repause = ''; });
+    await sleep(500);
+    await p3.locator('.nv-anchor').click();
+    await caughtUp(before, `a pause as the microphone closed (${mode})`);
+  }
   assert.equal(await p3.evaluate(() => window.__nudges), 0, 'nothing vibrates or notifies');
-  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play shows "Tap to resume cues" and the next tap resumes`);
+  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx3.close();
 } catch (err) {
