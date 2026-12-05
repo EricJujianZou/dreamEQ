@@ -1,0 +1,13 @@
+{
+  "name": "dream-api",
+  "version": "1.0.0",
+  "description": "Dream API: writes the scene and reads the morning report",
+  "main": "server.mjs",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0"
+  },
+  "private": true
+}
