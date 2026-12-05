@@ -168,13 +168,91 @@ def trace(eeg_volts):
             'minmax': base64.b64encode(q.tobytes()).decode('ascii')}
 
 
+# The brain rhythms shown on the page: YASA's default band edges, in Hz.
+BANDS = [('delta', 0.5, 4), ('theta', 4, 8), ('alpha', 8, 12), ('sigma', 12, 16), ('beta', 16, 30)]
+SPEC_HZ = (0.5, 30)  # spectrogram range
+SPEC_STEP_HZ = 0.5  # one spectrogram row per half hertz
+BAND_TRAIL_EPOCHS = 4  # band strengths are the mean of the last 2 minutes, so a headband could show them live
+RAW_S = 4  # seconds of signal kept from the middle of each 30-second period
+RAW_CLIP_UV = 100  # the raw window is stored as int8 over +-100 microvolts
+
+
+def brain(eeg_volts, n):
+    """Spectrogram, band strengths and a short raw window for every 30-second period, from the one channel."""
+    from scipy.signal import welch
+    x = eeg_volts[: n * EPOCH_S * SFREQ] * 1e6
+    epochs = x.reshape(n, EPOCH_S * SFREQ)
+    f, psd = welch(epochs, SFREQ, nperseg=4 * SFREQ, axis=1)  # 4-second windows, 0.25 Hz steps
+    # spectrogram: mean power in half-hertz rows, log scale, 0 to 255 between the 2nd and 98th percentile
+    edges = np.arange(SPEC_HZ[0], SPEC_HZ[1] + 1e-9, SPEC_STEP_HZ)
+    rows = np.stack([psd[:, (f >= a) & (f < b)].mean(axis=1) for a, b in zip(edges[:-1], edges[1:])], axis=1)
+    db = 10 * np.log10(rows + 1e-12)
+    lo, hi = np.percentile(db, 2), np.percentile(db, 98)
+    spec = np.clip(np.round((db - lo) / (hi - lo) * 255), 0, 255).astype(np.uint8)
+    # band strengths: share of 0.5 to 30 Hz power in each band, trailing mean over the last 2 minutes
+    total = psd[:, (f >= SPEC_HZ[0]) & (f < SPEC_HZ[1])].sum(axis=1)
+    share = np.stack([psd[:, (f >= a) & (f < b)].sum(axis=1) / total for _, a, b in BANDS], axis=1)
+    trail = np.stack([share[max(0, k - BAND_TRAIL_EPOCHS + 1): k + 1].mean(axis=0) for k in range(n)])
+    pct = np.round(trail * 100).astype(np.uint8)
+    # raw window: band-passed like a sleep lab display, middle RAW_S seconds of each period
+    xf = mne.filter.filter_data(x, SFREQ, 0.3, 30, verbose='error').reshape(n, EPOCH_S * SFREQ)
+    mid = (EPOCH_S - RAW_S) // 2 * SFREQ
+    raw = np.clip(np.round(xf[:, mid: mid + RAW_S * SFREQ] / RAW_CLIP_UV * 127), -127, 127).astype(np.int8)
+    b64 = lambda a: base64.b64encode(a.tobytes()).decode('ascii')
+    return {
+        'bands': [{'name': name, 'lo': a, 'hi': b} for name, a, b in BANDS],
+        'bandPct': b64(pct),  # n x 5, uint8 percent
+        'bandTrailMin': BAND_TRAIL_EPOCHS * EPOCH_S / 60,
+        'spec': {'loHz': SPEC_HZ[0], 'hiHz': SPEC_HZ[1], 'stepHz': SPEC_STEP_HZ, 'rows': spec.shape[1],
+                 'dbLo': round(float(lo), 1), 'dbHi': round(float(hi), 1), 'data': b64(spec)},  # n x rows, uint8
+        'raw': {'seconds': RAW_S, 'sfreq': SFREQ, 'clipUv': RAW_CLIP_UV, 'data': b64(raw)},  # n x RAW_S*SFREQ, int8
+    }
+
+
+def load(cache):
+    """The night from lights off to 30 minutes after the last sleep: (raw, human stages, lights-off time, n)."""
+    psg, hyp_path = fetch_data(subjects=[SUBJECT], recording=[NIGHT], path=cache, verbose='error')[0]
+    xls = os.path.join(cache, 'SC-subjects.xls')
+    if not os.path.exists(xls) or os.path.getsize(xls) == 0:
+        urllib.request.urlretrieve(XLS_URL, xls)
+    sheet = pd.read_excel(xls)
+    row = sheet[(sheet['subject'] == SUBJECT) & (sheet['night'] == NIGHT)].iloc[0]
+    raw = mne.io.read_raw_edf(psg, include=[EEG], preload=True, verbose='error')
+    start = raw.info['meas_date'].replace(tzinfo=None)
+    off = datetime.combine(start.date(), datetime.strptime(str(row['LightsOff']), '%H:%M:%S').time())
+    if off < start:
+        off += timedelta(days=1)
+    off_s = int((off - start).total_seconds())
+    total_epochs = int(raw.n_times // (EPOCH_S * SFREQ))
+    human_all = human_epochs(hyp_path, total_epochs)
+    first = off_s // EPOCH_S
+    sleep_idx = np.flatnonzero(np.isin(human_all, ['1', '2', '3', 'R']))
+    last = min(int(sleep_idx[-1]) + 1 + AFTER_LAST_SLEEP_EPOCHS, total_epochs)
+    raw.crop(first * EPOCH_S, last * EPOCH_S, include_tmax=False)
+    return raw, human_all[first:last], off, last - first
+
+
 def main():
     global DATA, INFO
     ap = argparse.ArgumentParser()
     ap.add_argument('--cache', required=True)
     ap.add_argument('--out', required=True)
     ap.add_argument('--workers', type=int, default=max(1, (os.cpu_count() or 2) - 2))
+    ap.add_argument('--brain-only', action='store_true',
+                    help='keep the stages and cues already in --out and only redo the spectrogram, bands and raw window')
     args = ap.parse_args()
+
+    if args.brain_only:
+        raw, human, off, n = load(args.cache)
+        with open(args.out) as fh:
+            out = json.load(fh)
+        assert out['human'] == ''.join(human) and out['night']['periods'] == n, 'night in --out does not match'
+        out.pop('trace', None)
+        out['brain'] = brain(raw.get_data()[0], n)
+        with open(args.out, 'w') as fh:
+            json.dump(out, fh, separators=(',', ':'))
+        print('periods', n, 'bytes', os.path.getsize(args.out))
+        return
 
     psg, hyp_path = fetch_data(subjects=[SUBJECT], recording=[NIGHT], path=args.cache, verbose='error')[0]
     xls = os.path.join(args.cache, 'SC-subjects.xls')
@@ -223,7 +301,7 @@ def main():
                  'lateClock': {'windowMin': list(LATE_WINDOW_MIN), 'spacingMin': LATE_SPACING_MIN, 'inApp': False}},
         'model': ''.join(live), 'modelWholeNight': ''.join(whole), 'human': ''.join(human),
         'cues': cues, 'clock': {'app': app, 'late': late},
-        'stats': stats, 'trace': trace(DATA[0]),
+        'stats': stats, 'brain': brain(DATA[0], n),
         'versions': {'yasa': yasa.__version__, 'mne': mne.__version__},
         'source': SOURCE,
     }
