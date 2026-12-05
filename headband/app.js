@@ -22,7 +22,7 @@
     play: $('#play'), restart: $('#restart'), sound: $('#sound'),
     clock: $('#clock'), since: $('#since'), stageModel: $('#stage-model'), stageHuman: $('#stage-human'),
     flag: $('#cue-flag'), trace: $('#trace'), lanes: $('#lanes'), timeline: $('#timeline'),
-    loading: $('#loading'), agree: $('#agree'), about: $('#about'),
+    loading: $('#loading'), agree: $('#agree'), about: $('#about'), lateName: $('#late-name'),
   };
   const names = Array.from(document.querySelectorAll('.lane-name'));
   const COMPACT = window.matchMedia('(max-width: 760px), (max-height: 820px)');
@@ -84,15 +84,21 @@
     for (let i = 0; i < bin.length; i++) trace[i] = (bin.charCodeAt(i) << 24) >> 24;
 
     const s = D.stats;
+    const app = D.rule.appClock, late = D.rule.lateClock;
     const fill = {
-      eegHit: s.eegCuesInRem, eegAll: s.eegCues, clockHit: s.clockCuesInRem, clockAll: s.clockCues,
+      eegHit: s.eegCuesInRem, eegAll: s.eegCues, remFound: pct(s.live.remFound),
+      appHit: s.appClockCuesInRem, appAll: s.appClockCues, lateHit: s.lateClockCuesInRem, lateAll: s.lateClockCues,
       lightsOff: clockAt(0), yasa: D.versions.yasa, stable: minutes(D.rule.stableMin), repeat: minutes(D.rule.repeatMin),
-      win1: minutes(D.clock.windows[0].remMin), win2: minutes(D.clock.windows[1].remMin),
+      appSpacing: minutes(app.spacingMin), appWindow: minutes(app.windowMin), appDelay: minutes(app.delayMin),
+      appRem: minutes(D.clock.app.window.remMin),
+      lateSpacing: minutes(late.spacingMin), lateFrom: minutes(late.windowMin[0] / 60), lateTo: minutes(late.windowMin[1] / 60),
+      lateRem: minutes(D.clock.late.window.remMin),
       agree5: pct(s.live.agree5), agreeWhole: pct(s.wholeNight.agree5),
     };
     document.querySelectorAll('[data-k]').forEach((el) => { el.textContent = fill[el.dataset.k]; });
-    units(document.querySelector('[data-units="cues"]'), D.cues);
-    units(document.querySelector('[data-units="clock"]'), D.clock.cues);
+    units(document.querySelector('[data-units="eeg"]'), D.cues);
+    units(document.querySelector('[data-units="app"]'), D.clock.app.cues);
+    units(document.querySelector('[data-units="late"]'), D.clock.late.cues);
     els.agree.textContent = `matches the scorer ${pct(s.live.agree4)} of the night`;
     els.timeline.setAttribute('aria-valuemax', String(Math.round(nightS / 60)));
 
@@ -141,6 +147,9 @@
     const w = els.timeline.clientWidth;
     layout = { w, lanes, height: y - gap + axis, axisY: y - gap + 15 };
     lanes.forEach((l, i) => { names[i].style.top = l.nameTop + 'px'; });
+    // The late window's name ends where that window ends, when the lane has room for it.
+    const late = els.lateName, room = w - late.previousElementSibling.offsetWidth - 12 - late.offsetWidth - 2;
+    late.style.marginRight = Math.max(0, Math.min(w - xOf(D.clock.late.window.end), room)) + 'px';
     sizeCanvas(els.lanes, w, layout.height);
 
     const tr = els.trace.parentElement;
@@ -191,9 +200,9 @@
     ctx.fillStyle = C.panel;
     for (const l of layout.lanes) ctx.fillRect(0, l.top, layout.w, l.h);
 
-    // clock windows of the phone app
+    // the two clock windows: the app today, and the late window that is not built
     ctx.fillStyle = C.line;
-    for (const win of D.clock.windows) ctx.fillRect(xOf(win.start), clock.top, xOf(Math.min(win.end, nightS)) - xOf(win.start), clock.h);
+    for (const { window: win } of [D.clock.app, D.clock.late]) ctx.fillRect(xOf(win.start), clock.top, xOf(Math.min(win.end, nightS)) - xOf(win.start), clock.h);
 
     // whole clock hours: faint guides and labels
     ctx.font = '12px "Public Sans", sans-serif';
@@ -215,7 +224,8 @@
     drawHypno(ctx, D.human, human);
     drawHypno(ctx, D.model, model);
     drawTicks(ctx, D.cues, eeg);
-    drawTicks(ctx, D.clock.cues, clock);
+    drawTicks(ctx, D.clock.app.cues, clock);
+    drawTicks(ctx, D.clock.late.cues, clock);
     lanesStatic = cv;
   }
 

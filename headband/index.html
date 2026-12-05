@@ -38,16 +38,22 @@
     <div class="lede">
       <h1 id="title">With EEG, the cue waits for REM</h1>
       <p class="sub">A night from a public sleep study, replayed. An open model reads the brainwaves and plays a cue once REM has held for 2 minutes. The phone app has to go by the clock.</p>
-      <p class="notice"><svg class="ic"><use href="#i-replay"/></svg><span>Recorded data from another person. This is a replay, not live.</span></p>
+      <p class="notice"><svg class="ic"><use href="#i-replay"/></svg><span>There is no headband today. This is a replay of recorded public data.</span></p>
     </div>
     <dl class="score" aria-label="Cues that landed in REM, whole night">
       <div class="score-row eeg">
         <dt>With EEG</dt>
-        <dd><b data-k="eegHit">&nbsp;</b> of <span data-k="eegAll">&nbsp;</span> cues in REM<span class="units" data-units="cues" aria-hidden="true"></span></dd>
+        <dd><b data-k="eegHit">&nbsp;</b> of <span data-k="eegAll">&nbsp;</span> cues in REM<span class="units" data-units="eeg" aria-hidden="true"></span></dd>
+        <dd class="caveat">1 night, 1 person, <span data-k="eegAll"></span> cues. The live model found only <span data-k="remFound"></span> of this night's REM.</dd>
       </div>
       <div class="score-row clock">
-        <dt>Clock only</dt>
-        <dd><b data-k="clockHit">&nbsp;</b> of <span data-k="clockAll">&nbsp;</span> cues in REM<span class="units" data-units="clock" aria-hidden="true"></span></dd>
+        <dt>The app today, by the clock</dt>
+        <dd><b data-k="appHit">&nbsp;</b> of <span data-k="appAll">&nbsp;</span> cues in REM<span class="units" data-units="app" aria-hidden="true"></span></dd>
+        <dd class="why">Aimed at the short dreams of falling asleep, not at REM.</dd>
+      </div>
+      <div class="score-row clock">
+        <dt>Late clock window (not built)</dt>
+        <dd><b data-k="lateHit">&nbsp;</b> of <span data-k="lateAll">&nbsp;</span> cues in REM<span class="units" data-units="late" aria-hidden="true"></span></dd>
       </div>
     </dl>
   </section>
@@ -86,7 +92,7 @@
       <div class="lane-name"><span>Human scorer</span></div>
       <div class="lane-name"><span>Model</span><span class="note" id="agree"></span></div>
       <div class="lane-name"><span>Cues with EEG</span></div>
-      <div class="lane-name"><span>Cues by the clock</span></div>
+      <div class="lane-name"><span>Clock: the app today</span><span id="late-name">Clock: late window, not built</span></div>
       <canvas id="lanes" aria-hidden="true"></canvas>
     </div>
 
@@ -105,10 +111,12 @@
     <div class="about-body">
       <ul>
         <li><b>The night.</b> Recording SC4001 from the <a href="https://physionet.org/content/sleep-edfx/1.0.0/">Sleep-EDF Expanded</a> public sleep study on PhysioNet, shared under the <a href="https://opendatacommons.org/licenses/by/1-0/">Open Data Commons Attribution License 1.0</a>. A volunteer, not a Dream user. It plays from lights out at <span data-k="lightsOff"></span> to 30 minutes after the last sleep. The trace is the Fpz-Cz channel, forehead to crown.</li>
+        <li><b>Data citation.</b> B Kemp, AH Zwinderman, B Tuk, HAC Kamphuisen, JJL Oberyé. <a href="https://ieeexplore.ieee.org/document/867928/">Analysis of a sleep-dependent neuronal feedback loop: the slow-wave microcontinuity of the EEG</a>. IEEE-BME 47(9):1185-1194 (2000).</li>
         <li><b>The human scorer.</b> The study's own sleep expert marked a stage for every 30 seconds. Their stages 3 and 4 show here as Deep.</li>
         <li><b>The model.</b> <a href="https://github.com/raphaelvallat/yasa">YASA</a> <span data-k="yasa"></span> sleep staging, <a href="https://github.com/raphaelvallat/yasa/blob/master/LICENSE">BSD 3-Clause License</a>, trained by its authors on other people's nights. It read only this one EEG channel. For each 30 seconds it saw only the recording up to that moment, the way a headband would during the night.</li>
         <li><b>The cue.</b> Once the model says REM for <span data-k="stable"></span> minutes in a row, a cue plays. It plays again every <span data-k="repeat"></span> minutes while the model still says REM. A cue counts as in REM when the human scorer marked REM for the 30 seconds in which it plays.</li>
-        <li><b>The clock.</b> The phone app plays a cue every 3 minutes from 15 to 45 minutes after lights out, and again from 5 to 6 hours after lights out. Those windows held <span data-k="win1"></span> and <span data-k="win2"></span> minutes of REM on this night.</li>
+        <li><b>The app today.</b> After a delay from the Start sleep tap, the phone app plays <span data-k="appAll"></span> cues, 1 every <span data-k="appSpacing"></span> minutes for <span data-k="appWindow"></span> minutes. Here the delay is the app's default, <span data-k="appDelay"></span> minutes, counted from lights out. These cues aim at the short dreams of falling asleep, not at REM. That window held <span data-k="appRem"></span> minutes of REM on this night.</li>
+        <li><b>The late window.</b> Not in the app. A clock cue every <span data-k="lateSpacing"></span> minutes from <span data-k="lateFrom"></span> to <span data-k="lateTo"></span> hours after lights out, aimed at the long REM dreams of late night. That window held <span data-k="lateRem"></span> minutes of REM on this night.</li>
         <li><b>How close the model came.</b> With light sleep split in two, the way sleep labs score it, model and scorer match on <span data-k="agree5"></span> of the night. Run over the whole night at once, as YASA is usually used, it matches on <span data-k="agreeWhole"></span>.</li>
         <li><b>This page</b> counts visits and plays with Umami. No cookies.</li>
       </ul>

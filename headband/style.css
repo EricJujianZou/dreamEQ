@@ -57,7 +57,7 @@ button { font: inherit; color: inherit; }
 /* Title, what this is, and the result */
 .intro {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 440px);
   gap: 24px 56px;
   align-items: end;
   padding: 20px 0 28px;
@@ -78,8 +78,16 @@ h1 {
 }
 .notice .ic { color: var(--ink-soft); }
 
-.score { margin: 0; display: grid; gap: 18px; }
-.score-row { display: grid; grid-template-columns: 1fr; gap: 2px; }
+/* EEG on top with its caveat beside it; the two clock schedules below, side by side */
+.score { margin: 0; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: auto auto auto auto; gap: 18px 16px; }
+.score-row { display: grid; gap: 2px; align-content: start; min-width: 0; }
+.score-row.eeg { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; column-gap: 16px; }
+.score-row.eeg > :not(.caveat) { grid-column: 1; }
+.score .caveat { grid-column: 2; grid-row: 1 / span 2; text-wrap: pretty; }
+/* the clock rows share their label, number and note rows, so the numbers line up when a label wraps */
+.score-row.clock { grid-row: 2 / span 3; grid-template-rows: subgrid; row-gap: 2px; }
+.score-row.clock dt { align-self: end; text-wrap: balance; }
+.score .why { margin-top: 6px; text-wrap: pretty; }
 .score dt { color: var(--ink-soft); font-size: 15px; }
 .score dd { margin: 0; color: var(--ink-body); font-size: 15px; font-variant-numeric: tabular-nums; }
 .score dd b { font: 400 3rem/1 var(--serif); letter-spacing: -0.02em; color: var(--ink); margin-right: 2px; }
@@ -155,7 +163,7 @@ h1 {
 .lane-name {
   position: absolute; left: 0; right: 0;
   display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
-  font-size: 13px; line-height: 18px; color: var(--ink-soft); pointer-events: none;
+  font-size: 13px; line-height: 18px; color: var(--ink-soft); pointer-events: none; white-space: nowrap;
 }
 .lane-name .note { color: var(--ink-body); font-variant-numeric: tabular-nums; }
 
@@ -201,11 +209,18 @@ h1 {
   .readout { gap: 6px 24px; }
 }
 
+/* Tablets: the title column needs the room more than the score does */
+@media (min-width: 761px) and (max-width: 1023px) {
+  .intro { grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); }
+}
+
 /* Short laptop screens: keep the whole replay in view without scrolling */
 @media (min-width: 761px) and (max-height: 820px) {
   .bar { height: 48px; }
   .intro { padding: 8px 0 20px; }
   h1 { font-size: clamp(2.15rem, 4vw, 3rem); }
+  .score { row-gap: 12px; }
+  .score dd b { font-size: 2.5rem; }
 }
 
 @media (prefers-reduced-motion: reduce) {
