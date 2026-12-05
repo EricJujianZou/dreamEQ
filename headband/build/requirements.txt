@@ -1,0 +1,10 @@
+yasa==0.8.1
+mne==1.13.2
+lightgbm==4.7.0
+antropy==0.2.3
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.2
+scikit-learn==1.9.1
+xlrd==2.0.2
+pooch==1.9.0
