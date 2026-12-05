@@ -62,9 +62,12 @@ export async function startRecorder({ maxSec = 120, dictate = false, onText, onL
       liveText = `${finalText} ${interim}`.trim();
       onText?.(liveText);
     };
-    sr.onerror = (e) => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') listening = false; };
+    // Only a quiet pause restarts listening; any other error ends it, so a
+    // broken recognizer cannot loop. The clip keeps recording either way.
+    sr.onerror = (e) => { if (e.error !== 'no-speech') listening = false; };
+    let restarts = 0;
     sr.onend = () => {
-      if (listening) { try { sr.start(); return; } catch { /* finish */ } }
+      if (listening && restarts++ < 20) { try { sr.start(); return; } catch { /* finish */ } }
       endSignal();
     };
     try { sr.start(); } catch { listening = false; endSignal(); }
