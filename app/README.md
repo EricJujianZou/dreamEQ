@@ -12,12 +12,14 @@ at each cue. The cues run on the clock. The app does not detect sleep.
 
 - `web/`: the app. No build step. `app.js` has the screens.
   - `nightRow(n)` draws one night in the Journal list.
-  - `entryView(n)` draws an open night (clips, note, tags, "Dream this again").
+  - `entryView(n)` draws an open night (picture or quote, clips, note, tags,
+    "Dream this again"). `cardView(n)` draws the picture or the quote.
   - `sound.js` makes the track as one WAV. `recorder.js` and `clips.js` record
     and keep clips in IndexedDB on the phone.
 - `server/`: the API, Node, no framework. All routes are in `server.mjs`:
   `/dream/api/health`, `scene`, `analyze` (Claude), `transcribe` (ElevenLabs
-  speech to text), `word` (Piper speaks the anchor word).
+  speech to text), `word` (Piper speaks the anchor word), `picture` (OpenAI
+  makes one picture of a dream).
 - `deploy/`: the deploy script, the user service and the nginx lines.
 - `tests/e2e.mjs`: the end to end test in a headless browser at 390px.
 
@@ -31,10 +33,28 @@ The API reads `/home/ubuntu/data/dream/secrets.env` (mode 600, not in git):
   templates on the phone, labelled as such.
 - `ELEVENLABS_API_KEY`: optional. Without it, the phone's speech recognition
   makes the text, labelled as such.
-- `DREAM_STT_MODEL` (default `scribe_v3`) and `DREAM_MODEL` (default
-  `claude-opus-5-5`) are optional.
+- `OPENAI_API_KEY`: optional. Without it, the app does not show "Make a
+  picture", Settings shows "Pictures: Off", and "Show my words" still works.
+- `DREAM_STT_MODEL` (default `scribe_v3`), `DREAM_MODEL` (default
+  `claude-opus-5-5`) and `DREAM_IMAGE_MODEL` (default
+  `gpt-image-2.6-sunburst`) are optional.
 
 After you change the file: `systemctl --user restart dream`
+
+The last line of `journalctl --user -u dream -n 1 -o cat` tells which parts
+are on. When pictures are on, it ends with `pictures on (gpt-image-2.6-sunburst)`.
+
+## Dream pictures
+
+- The app makes a picture only when the user taps "Make a picture" on a night
+  that has a voice note transcript.
+- The request to OpenAI holds only a style line and the transcript. It does
+  not hold a name, an email, the app name or a user id.
+- The route uses the same passcode and the same daily cap as the other keyed
+  routes. The call stops after 85 seconds, because nginx stops at 90.
+- The phone keeps the picture in the IndexedDB clip store (id `pic-<night id>`).
+  The server does not keep it. The server log gives the size and the token
+  count of each picture, not the text.
 
 ## Deploy
 
@@ -49,9 +69,9 @@ apps.ericzou.dev site since 2026-12-05.
 
     node app/tests/e2e.mjs
 
-It starts its own API with a mock ElevenLabs, runs the three screens in demo
-speed, decodes the track to check the cue times, and checks that entries
-survive a reload.
+It starts its own API with a mock ElevenLabs and a mock OpenAI, runs the three
+screens in demo speed, decodes the track to check the cue times, and checks
+that entries and pictures survive a reload.
 
 ## Analytics
 
