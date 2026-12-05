@@ -2,8 +2,10 @@
 // Chromium. It starts its own servers: one with no keys (the fallbacks), one
 // with a speech to text key that points at a mock ElevenLabs endpoint, one to
 // test the limits (per address and per day) and one with the passcode switch on.
-// Run: node app/tests/e2e.mjs   (set PLAYWRIGHT to the playwright-core index.mjs;
-// set DREAM_E2E_PORT to move the five ports, 8827 to 8831 by default)
+// Run: npm test in app/ (after npm install), or node app/tests/e2e.mjs.
+// Playwright comes from app/node_modules (playwright-core, a dev dependency).
+// Set PLAYWRIGHT to the path of another playwright-core index.mjs to use that
+// one instead. Set DREAM_E2E_PORT to move the five ports (8827 to 8831 by default).
 // It takes no screenshots. Widths are measured with scrollWidth.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -17,8 +19,11 @@ import { PRESETS } from '../web/presets.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(HERE, '..');
-const PW = process.env.PLAYWRIGHT || '/home/ubuntu/projects/dino-siege/node_modules/playwright-core/index.mjs';
-const { chromium } = await import(PW);
+const PW = process.env.PLAYWRIGHT || 'playwright-core';
+const { chromium } = await import(PW).catch((err) => {
+  console.error(`Playwright did not load from ${PW}. Run "npm install" in app/, or set PLAYWRIGHT to the path of playwright-core's index.mjs. Then run "npx playwright-core install chromium" if no browser is installed.`);
+  throw err;
+});
 
 const BASE = Number(process.env.DREAM_E2E_PORT || 8827);
 const PORT_A = BASE; // speech to text key, mock ElevenLabs
@@ -241,6 +246,15 @@ try {
   await page.locator('[data-act="close-sheet"]').click();
   step('Tonight opens on a pick list of 8 presets; settings label the fallbacks "Templates on this phone" and "Phone speech recognition"');
 
+  // An empty journal says what to do and leads back to Tonight; it is never a blank page.
+  await page.locator('.tab[data-tab="journal"]').click();
+  assert.ok(await page.locator('#journal-empty').isVisible(), 'the empty journal shows a line and a button');
+  assert.match(await page.locator('#journal').innerText(), /after you answer the morning question/);
+  await measure('Empty journal');
+  await page.locator('#journal-empty [data-act="to-tonight"]').click();
+  assert.ok(await page.locator('#tonight').isVisible(), 'the button goes back to Tonight');
+  step('the journal with no nights says what to do and has a button back to Tonight');
+
   // Night 1: one tap on a scene, one tap on Start sleep.
   await page.locator('[data-act="pick"][data-id="preset:sea"]').click();
   assert.ok(await page.locator('#dock [data-act="start"]').isVisible(), 'Start sleep shows after one tap');
@@ -412,6 +426,25 @@ try {
   await page.locator('[data-act="night-close"]').click();
   assert.equal((await store()).nights.length, 2, 'closing at once with nothing recorded drops the night');
   step('a built scene is saved with its seed and spoken word, survives a reload, and starts with the same sound');
+
+  // A night closed with the close button after 3 minutes, with no answer and
+  // no clip, stays in the journal so the question can still be answered.
+  await page.evaluate(() => {
+    const s = JSON.parse(localStorage.getItem('dream.v2'));
+    const t = Date.now() - 2 * 3600e3;
+    s.nights.push({ id: 'closed-1', kind: 'night', createdAt: t, sleptAt: t, demo: true, delayMin: 15, sceneId: 'preset:forest', anchor: 'The forest', scene: 'Tall pines.', seed: 7, word: false, answer: null, answeredAt: null, closedAt: t + 10 * 60e3, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null });
+    localStorage.setItem('dream.v2', JSON.stringify(s));
+  });
+  await page.reload();
+  await page.waitForLoadState('networkidle');
+  await page.locator('.tab[data-tab="journal"]').click();
+  const closedRow = page.locator('#dream-list li[data-night="closed-1"]');
+  assert.match(await closedRow.innerText(), /The forest[\s\S]*Not answered/);
+  await closedRow.locator('[data-act="open"]').click();
+  await closedRow.locator('[data-act="answer"][data-v="no"]').click();
+  assert.equal((await store()).nights.find((n) => n.id === 'closed-1').answer, 'no');
+  assert.equal(await page.locator('#hit-rate').textContent(), '25%');
+  step('a night closed without an answer shows in the journal as "Not answered" and takes the answer there');
   assert.deepEqual(errors, [], 'no page errors');
   await ctx.close();
 
