@@ -4,7 +4,8 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=/home/ubuntu/apps/dream/server
-# The keys and the passcode: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PASSCODE.
+# The keys: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, OPENAI_API_KEY. Optional:
+# DREAM_DAILY_CAP (100), DREAM_REQUIRE_PASS=1 with DREAM_PASSCODE (off by default).
 # The file is outside the repo, mode 600. The "-" lets the API start without it.
 EnvironmentFile=-/home/ubuntu/data/dream/secrets.env
 Environment=DREAM_PORT=8806

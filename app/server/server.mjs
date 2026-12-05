@@ -3,13 +3,18 @@
 // a scene's anchor word for the sleep track.
 // Without ANTHROPIC_API_KEY the scene and analyze routes answer 503, and
 // without ELEVENLABS_API_KEY the transcribe route answers 503; the phone then
-// uses its on-device fallback. Every keyed call needs the passcode header.
+// uses its on-device fallback. Keyed calls are open to every visitor, with
+// limits: 20 an hour per address (5 of them pictures) and DREAM_DAILY_CAP a
+// day for all visitors. The address comes from X-Forwarded-For, which nginx
+// sets; the server listens on 127.0.0.1 only, so no client can set it.
 //
-// Env: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PASSCODE, DREAM_PORT
-// (8806), DREAM_MODEL (claude-opus-5-5), DREAM_STT_MODEL (scribe_v3),
-// DREAM_STT_URL (the ElevenLabs endpoint; tests point it at a mock),
-// DREAM_DAILY_CAP (300), DREAM_DATA (word cache folder), DREAM_STATIC (serve
-// ../web at /dream/ for local tests; nginx serves the files in production).
+// Env: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PORT (8806), DREAM_MODEL
+// (claude-opus-5-5), DREAM_STT_MODEL (scribe_v3), DREAM_STT_URL (the
+// ElevenLabs endpoint; tests point it at a mock), DREAM_DAILY_CAP (100),
+// DREAM_DATA (word cache folder), DREAM_STATIC (serve ../web at /dream/ for
+// local tests; nginx serves the files in production). DREAM_REQUIRE_PASS=1
+// (default off) makes every keyed call ask for DREAM_PASSCODE in the header
+// x-dream-pass.
 // Voice settings are in voice.mjs.
 import http from 'node:http';
 import { readFile, writeFile, mkdir } from 'node:fs/promises';
@@ -23,7 +28,11 @@ const WORDS = path.join(process.env.DREAM_DATA || path.join(os.homedir(), 'data/
 const PORT = Number(process.env.DREAM_PORT || 8806);
 const MODEL = process.env.DREAM_MODEL || 'claude-opus-5-5';
 const PASS = process.env.DREAM_PASSCODE || '';
-const DAILY_CAP = Number(process.env.DREAM_DAILY_CAP || 300);
+const REQUIRE_PASS = process.env.DREAM_REQUIRE_PASS === '1';
+const OPEN = !REQUIRE_PASS || Boolean(PASS); // with the switch on and no passcode set, keyed routes stay closed
+const DAILY_CAP = Number(process.env.DREAM_DAILY_CAP || 100);
+const IP_HOUR = 20; // keyed calls per address per hour
+const PIC_HOUR = 5; // pictures per address per hour, inside the 20
 const STATIC = process.env.DREAM_STATIC || '';
 const KEY = process.env.ANTHROPIC_API_KEY || '';
 const client = KEY ? new Anthropic() : null;
@@ -89,21 +98,46 @@ async function ask(system, user, schema, maxTokens) {
   return JSON.parse(text);
 }
 
-// Limits: per address, per minute; and one cap per day for all callers.
-const perIp = new Map();
+// Limits for keyed calls: per address per hour, and one cap per day (UTC) for
+// all callers. A refused call does not count. Counters live in memory.
+const HOUR = 3_600_000;
+const perIp = new Map(); // address -> times of keyed calls in the last hour
+const picIp = new Map(); // address -> times of pictures in the last hour
 let day = '';
 let dayCount = 0;
-function allowed(ip) {
-  const now = Date.now();
+function capped() {
   const today = new Date().toISOString().slice(0, 10);
-  if (today !== day) { day = today; dayCount = 0; perIp.clear(); }
-  if (dayCount >= DAILY_CAP) return false;
-  const recent = (perIp.get(ip) || []).filter((t) => now - t < 60_000);
-  if (recent.length >= 8) return false;
-  recent.push(now);
-  perIp.set(ip, recent);
+  if (today !== day) { day = today; dayCount = 0; }
+  return dayCount >= DAILY_CAP;
+}
+const recent = (map, ip, now) => (map.get(ip) || []).filter((t) => now - t < HOUR);
+function prune(map, now) {
+  if (map.size < 5000) return;
+  for (const [ip, times] of map) if (!times.some((t) => now - t < HOUR)) map.delete(ip);
+}
+// Returns null when the call may go on, or the refusal to send.
+function limit(ip, isPicture) {
+  if (capped()) return [503, { error: 'daily_cap', message: `The demo has used its ${DAILY_CAP} calls for today. Try again tomorrow.` }];
+  const now = Date.now();
+  const calls = recent(perIp, ip, now);
+  if (calls.length >= IP_HOUR) return [429, { error: 'slow down', message: `Too many requests from this address: ${IP_HOUR} an hour. Try again later.` }];
+  const pics = isPicture ? recent(picIp, ip, now) : null;
+  if (pics && pics.length >= PIC_HOUR) return [429, { error: 'slow down', message: `Too many pictures from this address: ${PIC_HOUR} an hour. Try again later.` }];
+  prune(perIp, now);
+  perIp.set(ip, [...calls, now]);
+  if (pics) { prune(picIp, now); picIp.set(ip, [...pics, now]); }
   dayCount++;
-  return true;
+  return null;
+}
+// Runs the checks every keyed route shares. Returns true when it answered.
+function refuse(req, res, ip, hasKey, isPicture) {
+  let no = null;
+  if (req.method !== 'POST') no = [405, { error: 'post only' }];
+  else if (!hasKey || !OPEN) no = [503, { error: 'no_key' }];
+  else if (REQUIRE_PASS && !passOk(req.headers['x-dream-pass'])) no = [401, { error: 'passcode' }];
+  else no = limit(ip, isPicture);
+  if (no) send(res, no[0], no[1]);
+  return Boolean(no);
 }
 
 // The spoken word costs no key, so it needs no passcode, but it runs a local
@@ -260,13 +294,12 @@ const server = http.createServer(async (req, res) => {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   try {
     if (url.pathname === '/dream/api/health') {
-      return send(res, 200, { ai: Boolean(client && PASS), stt: Boolean(ELEVEN && PASS), pic: Boolean(OPENAI && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+      // A feature is usable when its key is set and today's cap is not reached.
+      const open = OPEN && !capped();
+      return send(res, 200, { ai: Boolean(client) && open, stt: Boolean(ELEVEN) && open, pic: Boolean(OPENAI) && open, model: client ? MODEL : null, pass: !REQUIRE_PASS || passOk(req.headers['x-dream-pass']), capped: capped() });
     }
     if (url.pathname === '/dream/api/picture') {
-      if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
-      if (!OPENAI || !PASS) return send(res, 503, { error: 'no_key' });
-      if (!passOk(req.headers['x-dream-pass'])) return send(res, 401, { error: 'passcode' });
-      if (!allowed(ip)) return send(res, 429, { error: 'slow down' });
+      if (refuse(req, res, ip, Boolean(OPENAI), true)) return;
       const text = clean((await readBody(req)).text, 3000);
       if (!text) return send(res, 400, { error: 'empty' });
       const jpeg = await picture(text);
@@ -274,10 +307,7 @@ const server = http.createServer(async (req, res) => {
       return res.end(jpeg);
     }
     if (url.pathname === '/dream/api/transcribe') {
-      if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
-      if (!ELEVEN || !PASS) return send(res, 503, { error: 'no_key' });
-      if (!passOk(req.headers['x-dream-pass'])) return send(res, 401, { error: 'passcode' });
-      if (!allowed(ip)) return send(res, 429, { error: 'slow down' });
+      if (refuse(req, res, ip, Boolean(ELEVEN), false)) return;
       const audio = await readRaw(req, CLIP_LIMIT);
       if (audio.length < 800) return send(res, 400, { error: 'empty' });
       return send(res, 200, await transcribe(audio, req.headers['content-type']));
@@ -298,10 +328,7 @@ const server = http.createServer(async (req, res) => {
     }
     const m = url.pathname.match(/^\/dream\/api\/(scene|analyze)$/);
     if (m) {
-      if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
-      if (!client || !PASS) return send(res, 503, { error: 'no_key' });
-      if (!passOk(req.headers['x-dream-pass'])) return send(res, 401, { error: 'passcode' });
-      if (!allowed(ip)) return send(res, 429, { error: 'slow down' });
+      if (refuse(req, res, ip, Boolean(client), false)) return;
       const body = await readBody(req);
       return send(res, 200, await routes[m[1]](body));
     }
@@ -328,5 +355,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && PASS ? 'on' : 'off'}, model ${MODEL}, speech to text ${ELEVEN && PASS ? `on (${STT_MODEL})` : 'off'}, pictures ${OPENAI && PASS ? `on (${IMAGE_MODEL})` : 'off'}`);
+  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && OPEN ? 'on' : 'off'}, model ${MODEL}, speech to text ${ELEVEN && OPEN ? `on (${STT_MODEL})` : 'off'}, pictures ${OPENAI && OPEN ? `on (${IMAGE_MODEL})` : 'off'}, passcode ${REQUIRE_PASS ? 'required' : 'off'}, ${DAILY_CAP} keyed calls a day, ${IP_HOUR} an hour per address`);
 });
