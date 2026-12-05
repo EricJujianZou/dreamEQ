@@ -353,6 +353,8 @@ details.scene-fold p { margin: 0; font: 400 16px/1.55 var(--serif); color: var(-
 .nv-anchor { margin: 0; max-width: 100%; font: 400 34px/1.1 var(--serif); letter-spacing: -0.02em; color: #9a9da3; text-align: center; text-wrap: balance; overflow-wrap: anywhere; }
 .nv-track { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 70px; }
 .nv-state { display: flex; align-items: center; gap: 2px; min-height: 26px; margin: 0; font: 500 13px var(--mono); color: #6d6f74; }
+button.nv-state { border: 0; background: none; padding: 0 14px 0 0; border-radius: 22px; color: #8d8f94; }
+button.nv-state:active { background: #111215; }
 .nv-cue {
   display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px;
   border: 1px solid #1c1e22; border-radius: 22px; background: none; color: #8d8f94; font-size: 15px;
