@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Dream headband preview</title>
+<meta name="description" content="A recorded night from a public sleep study, replayed. An open model reads the EEG and plays a cue once REM holds for 2 minutes.">
+<meta name="theme-color" content="#0d0e10">
+<meta name="robots" content="noindex">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Newsreader:opsz,wght@6..72,400;6..72,500&family=Public+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="style.css">
+<link rel="preload" href="data/night.json" as="fetch" crossorigin>
+<script defer src="https://analytics.ugmi.ca/script.js" data-website-id="6fbad343-bbf9-4b8c-bf78-9c6d35a3c436" data-domains="media.ericzou.dev" data-exclude-search="true" data-exclude-hash="true"></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 4.5h3.5v15H7zM13.5 4.5H17v15h-3.5z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-restart" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5"/></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></symbol>
+    <symbol id="i-mute" viewBox="0 0 24 24"><path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/></symbol>
+    <symbol id="i-replay" viewBox="0 0 24 24"><path d="M3.5 12a8.5 8.5 0 1 0 8.5-8.5"/><path d="M12 3.5L9.5 1M12 3.5L9.5 6"/><circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-cue" viewBox="0 0 24 24"><path d="M5 10h3l4-3.5v11L8 14H5z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></symbol>
+  </defs>
+</svg>
+
+<div class="page">
+  <header class="bar">
+    <span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+    <span class="name">Dream</span>
+    <span class="kind">Headband preview</span>
+  </header>
+
+  <section class="intro" aria-labelledby="title">
+    <div class="lede">
+      <h1 id="title">With EEG, the cue waits for REM</h1>
+      <p class="sub">A night from a public sleep study, replayed. An open model reads the brainwaves and plays a cue once REM has held for 2 minutes. The phone app has to go by the clock.</p>
+      <p class="notice"><svg class="ic"><use href="#i-replay"/></svg><span>Recorded data from another person. This is a replay, not live.</span></p>
+    </div>
+    <dl class="score" aria-label="Cues that landed in REM, whole night">
+      <div class="score-row eeg">
+        <dt>With EEG</dt>
+        <dd><b data-k="eegHit">&nbsp;</b> of <span data-k="eegAll">&nbsp;</span> cues in REM<span class="units" data-units="cues" aria-hidden="true"></span></dd>
+      </div>
+      <div class="score-row clock">
+        <dt>Clock only</dt>
+        <dd><b data-k="clockHit">&nbsp;</b> of <span data-k="clockAll">&nbsp;</span> cues in REM<span class="units" data-units="clock" aria-hidden="true"></span></dd>
+      </div>
+    </dl>
+  </section>
+
+  <section class="player" aria-label="Replay">
+    <div class="deck">
+      <button class="btn play" type="button" id="play" disabled>
+        <svg class="ic"><use href="#i-play"/></svg><span>Play the night</span>
+      </button>
+      <button class="btn icon" type="button" id="restart" aria-label="Back to lights out" disabled><svg class="ic"><use href="#i-restart"/></svg></button>
+      <button class="btn icon" type="button" id="sound" aria-label="Sound on" aria-pressed="true" disabled><svg class="ic"><use href="#i-sound"/></svg></button>
+    </div>
+    <div class="readout" aria-live="off">
+      <div class="clock">
+        <span class="big" id="clock">00:38</span>
+        <span class="small" id="since">Lights out</span>
+      </div>
+      <div class="stage">
+        <span class="big" id="stage-model">Awake</span>
+        <span class="small">Model. Scorer: <b id="stage-human">Awake</b></span>
+      </div>
+    </div>
+
+    <figure class="trace">
+      <figcaption>Forehead EEG</figcaption>
+      <div class="cue-flag" id="cue-flag"><svg class="ic"><use href="#i-cue"/></svg><span>Cue</span></div>
+      <canvas id="trace" aria-label="EEG trace of the last 5 minutes"></canvas>
+    </figure>
+
+    <div class="loading" id="loading" role="status">
+      <span class="track"><span></span></span>
+      <span>Loading the recorded night</span>
+    </div>
+
+    <div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Time in the night" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+      <div class="lane-name"><span>Human scorer</span></div>
+      <div class="lane-name"><span>Model</span><span class="note" id="agree"></span></div>
+      <div class="lane-name"><span>Cues with EEG</span></div>
+      <div class="lane-name"><span>Cues by the clock</span></div>
+      <canvas id="lanes" aria-hidden="true"></canvas>
+    </div>
+
+    <ul class="legend" aria-label="Key">
+      <li><i class="sw awake"></i>Awake</li>
+      <li><i class="sw rem"></i>REM</li>
+      <li><i class="sw light"></i>Light</li>
+      <li><i class="sw deep"></i>Deep</li>
+      <li><i class="tick hit"></i>Cue in REM</li>
+      <li><i class="tick miss"></i>Cue outside REM</li>
+    </ul>
+  </section>
+
+  <details class="about" id="about">
+    <summary>About this replay</summary>
+    <div class="about-body">
+      <ul>
+        <li><b>The night.</b> Recording SC4001 from the <a href="https://physionet.org/content/sleep-edfx/1.0.0/">Sleep-EDF Expanded</a> public sleep study on PhysioNet, shared under the <a href="https://opendatacommons.org/licenses/by/1-0/">Open Data Commons Attribution License 1.0</a>. A volunteer, not a Dream user. It plays from lights out at <span data-k="lightsOff"></span> to 30 minutes after the last sleep. The trace is the Fpz-Cz channel, forehead to crown.</li>
+        <li><b>The human scorer.</b> The study's own sleep expert marked a stage for every 30 seconds. Their stages 3 and 4 show here as Deep.</li>
+        <li><b>The model.</b> <a href="https://github.com/raphaelvallat/yasa">YASA</a> <span data-k="yasa"></span> sleep staging, <a href="https://github.com/raphaelvallat/yasa/blob/master/LICENSE">BSD 3-Clause License</a>, trained by its authors on other people's nights. It read only this one EEG channel. For each 30 seconds it saw only the recording up to that moment, the way a headband would during the night.</li>
+        <li><b>The cue.</b> Once the model says REM for <span data-k="stable"></span> minutes in a row, a cue plays. It plays again every <span data-k="repeat"></span> minutes while the model still says REM. A cue counts as in REM when the human scorer marked REM for the 30 seconds in which it plays.</li>
+        <li><b>The clock.</b> The phone app plays a cue every 3 minutes from 15 to 45 minutes after lights out, and again from 5 to 6 hours after lights out. Those windows held <span data-k="win1"></span> and <span data-k="win2"></span> minutes of REM on this night.</li>
+        <li><b>How close the model came.</b> With light sleep split in two, the way sleep labs score it, model and scorer match on <span data-k="agree5"></span> of the night. Run over the whole night at once, as YASA is usually used, it matches on <span data-k="agreeWhole"></span>.</li>
+        <li><b>This page</b> counts visits and plays with Umami. No cookies.</li>
+      </ul>
+    </div>
+  </details>
+</div>
+
+<script src="app.js" defer></script>
+</body>
+</html>
