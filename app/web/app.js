@@ -131,6 +131,7 @@ function loadWord(sc) {
   if (!sc) return Promise.resolve(null);
   if (words.has(sc.id)) return Promise.resolve(words.get(sc.id));
   const p = (async () => {
+    await null; // finish after the pending entry below is set, even when no fetch is needed
     try {
       let bytes;
       if (sc.source === 'preset') {
@@ -523,6 +524,11 @@ function scheduleQueue() {
   const times = store.nights.flatMap((n) => (n.clips || []).filter((c) => c.stt === 'queued' && c.audio && c.retryAt).map((c) => c.retryAt));
   if (times.length && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, Math.min(...times) - Date.now()));
 }
+// Back online or back in the app: waiting clips try again now.
+function retryNow() {
+  for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued') c.retryAt = 0;
+  checkServer().then(runQueue);
+}
 function retryClip(nightId, id) {
   const c = nightById(nightId)?.clips.find((x) => x.id === id);
   if (!c) return;
@@ -583,10 +589,10 @@ async function buildScene() {
   try { out = await api('scene', { anchor, detail }); } catch { out = localScene({ anchor, detail }); }
   const wait = 600 - (Date.now() - shown); // keep the bar up long enough to read
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-  addScene({ anchor: out.anchor || anchor, scene: out.scene, detail, source: out.source });
   ui.building = false;
   ui.draft = { anchor: '', detail: '' };
   saveDraft();
+  addScene({ anchor: out.anchor || anchor, scene: out.scene, detail, source: out.source });
   track('scene-built', { source: out.source });
 }
 function addScene({ anchor, scene, detail = '', source, seed, fromNight = null }) {
@@ -996,7 +1002,7 @@ document.addEventListener('visibilitychange', () => {
     if (ui.rec && ui.rec.handle) stopRec();
     return;
   }
-  checkServer().then(runQueue);
+  retryNow();
   if (ui.nightView) {
     const n = nightById(ui.nightView);
     if (!n || n.answer || Date.now() >= n.endsAt) {
@@ -1012,7 +1018,7 @@ document.addEventListener('visibilitychange', () => {
     else if (waitingNight()) go('morning');
   }
 });
-window.addEventListener('online', runQueue);
+window.addEventListener('online', retryNow);
 
 // ---------- start ----------
 (function init() {
