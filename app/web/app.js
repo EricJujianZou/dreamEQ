@@ -69,8 +69,8 @@ const ui = {
   tab: 'tonight', building: false, writing: false,
   draft: { anchor: draft0.anchor || '', detail: draft0.detail || '' },
   rehearsing: false, readingIdx: -1, nightView: null, nightState: '', openId: null, dim: false,
-  ai: false, aiKey: false, stt: false, sttKey: false, rec: null, recNote: '', detailBusy: false,
-  analyzing: new Set(), uploading: new Set(), playing: null, deferred: false,
+  ai: false, aiKey: false, stt: false, sttKey: false, pic: false, picKey: false, rec: null, recNote: '', detailBusy: false,
+  analyzing: new Set(), uploading: new Set(), picturing: new Set(), picNote: new Map(), playing: null, deferred: false,
 };
 
 // ---------- server: AI and speech to text, each with a fallback on the phone ----------
@@ -80,9 +80,11 @@ async function checkServer() {
     const j = await r.json();
     ui.aiKey = Boolean(j.ai);
     ui.sttKey = Boolean(j.stt);
+    ui.picKey = Boolean(j.pic);
     ui.ai = Boolean(j.ai && j.pass);
     ui.stt = Boolean(j.stt && j.pass);
-  } catch { ui.ai = ui.aiKey = ui.stt = ui.sttKey = false; }
+    ui.pic = Boolean(j.pic && j.pass);
+  } catch { ui.ai = ui.aiKey = ui.stt = ui.sttKey = ui.pic = ui.picKey = false; }
 }
 async function api(route, body) {
   if (!ui.ai) throw new Error('ai off');
@@ -202,6 +204,103 @@ function warmClips(n) {
     clipUrls.set(c.id, null);
     getClip(c.id).then((row) => { if (row) clipUrls.set(c.id, URL.createObjectURL(row.blob)); else clipUrls.delete(c.id); }).catch(() => clipUrls.delete(c.id));
   }
+}
+// ---------- dream picture: made only when the user taps, kept on this phone ----------
+const picUrls = new Map(); // picture id -> object URL
+const spoken = (n) => (n?.clips || []).map((c) => String(c.text || '').trim()).filter(Boolean).join('\n');
+function picSrc(n) {
+  const id = n.pic?.id;
+  if (!id) return '';
+  if (!picUrls.has(id)) {
+    picUrls.set(id, null);
+    getClip(id).then((row) => {
+      if (!row) { picUrls.delete(id); return; }
+      const url = URL.createObjectURL(row.blob);
+      picUrls.set(id, url);
+      document.querySelectorAll(`img[data-pic="${CSS.escape(id)}"]`).forEach((img) => { img.src = url; });
+    }).catch(() => picUrls.delete(id));
+  }
+  return picUrls.get(id) || '';
+}
+function picError(status) {
+  if (status === 401) return 'The passcode did not work. Check it in Settings.';
+  if (status === 503) return 'Pictures are off right now.';
+  if (status === 429) return 'Too many tries. Wait a minute, then try again.';
+  if (status === 422) return 'OpenAI would not draw this one. Your words are still here.';
+  return 'The picture did not come through. Try again.';
+}
+async function makePicture(id) {
+  const n = nightById(id);
+  const text = spoken(n);
+  if (!n || !text || !ui.pic || ui.picturing.has(id)) return;
+  ui.picturing.add(id);
+  ui.picNote.delete(id);
+  track('picture-make');
+  rerender();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 100000);
+  try {
+    const r = await fetch('api/picture', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-dream-pass': store.settings.pass || '' },
+      body: JSON.stringify({ text }),
+      signal: ctrl.signal,
+    });
+    if (!r.ok) throw Object.assign(new Error(`http ${r.status}`), { status: r.status });
+    const blob = await r.blob();
+    if (blob.size < 500) throw new Error('empty picture');
+    const picId = `pic-${n.id}`;
+    await putClip({ id: picId, blob, mime: blob.type || 'image/jpeg', sec: 0, at: Date.now() });
+    const old = picUrls.get(picId);
+    if (old) URL.revokeObjectURL(old);
+    picUrls.set(picId, URL.createObjectURL(blob));
+    n.pic = { id: picId, at: Date.now() };
+    n.card = 'picture';
+    save();
+    track('picture-made');
+  } catch (err) {
+    ui.picNote.set(id, picError(err.status));
+    track('picture-failed', { status: err.status || 0 });
+    if (err.status === 401 || err.status === 503) checkServer();
+  } finally {
+    clearTimeout(timer);
+    ui.picturing.delete(id);
+    rerender();
+  }
+}
+function showCard(id, v) {
+  const n = nightById(id);
+  if (!n) return;
+  n.card = v;
+  save();
+  if (v === 'words') track('words-card');
+  rerender();
+}
+// The dream as a picture or as a quote of the user's own words, never made on its own.
+function cardView(n) {
+  const text = spoken(n);
+  if (!text) return '';
+  const note = ui.picNote.get(n.id);
+  const noteLine = note ? `<p class="muted card-note">${esc(note)}</p>` : '';
+  if (ui.picturing.has(n.id)) return '<div class="loading dream-card"><div class="track-bar"></div><p>Making the picture</p></div>';
+  const makeLink = ui.pic ? `<button class="link" data-act="pic-make" data-id="${n.id}">Make a picture</button>` : '';
+  if (n.card === 'picture' && n.pic) {
+    const src = picSrc(n);
+    return `<div class="dream-card">
+      <img class="dream-pic" data-pic="${n.pic.id}"${src ? ` src="${src}"` : ''} alt="A picture made from this dream" width="1024" height="1024">
+      <div class="card-links"><button class="link" data-act="card" data-v="words" data-id="${n.id}">Show my words instead</button></div>
+    </div>${noteLine}`;
+  }
+  if (n.card === 'words') {
+    return `<div class="dream-card">
+      <p class="quote dream-quote">${esc(firstWords(text, 60))}</p>
+      ${n.pic || makeLink ? `<div class="card-links">${n.pic ? `<button class="link" data-act="card" data-v="picture" data-id="${n.id}">Show the picture</button>` : makeLink}</div>` : ''}
+    </div>${noteLine}`;
+  }
+  return `<div class="row-actions dream-card">
+      ${ui.pic ? `<button class="btn second half" data-act="pic-make" data-id="${n.id}">${icon('image', 'ic sm')} Make a picture</button>` : ''}
+      <button class="btn second${ui.pic ? ' half' : ''}" data-act="card" data-v="words" data-id="${n.id}">${icon('quote', 'ic sm')} Show my words</button>
+    </div>${noteLine}`;
 }
 function playClip(id) {
   stopRehearsal();
@@ -793,6 +892,7 @@ function nightRow(n, withEntry) {
     <button class="list-row" data-act="open" data-id="${n.id}" aria-expanded="${open}">
       <span class="date">${esc(shortDate(when(n)))}</span>
       <span class="row-main"><span class="row-title">${esc(title)}</span>${sub ? `<span class="row-sub">${esc(sub)}</span>` : ''}</span>
+      ${n.pic && n.card === 'picture' ? `<img class="row-pic" data-pic="${n.pic.id}"${picSrc(n) ? ` src="${picSrc(n)}"` : ''} alt="" width="44" height="44">` : ''}
       ${mark(n.answer)}
     </button>
     ${open ? entryView(n) : ''}
@@ -814,6 +914,7 @@ function entryView(n) {
   warmClips(n);
   return `<div class="entry">
     ${n.anchor ? askView(n, true) : ''}
+    ${cardView(n)}
     ${clipsView(n)}
     ${noteView(n)}
     ${analysisView(n)}
@@ -858,7 +959,8 @@ function openSettings() {
   const s = store.settings;
   const writing = ui.ai ? 'Claude' : ui.aiKey ? 'Needs passcode' : 'Templates on this phone';
   const stt = ui.stt ? 'ElevenLabs' : ui.sttKey ? 'Needs passcode' : canDictate ? 'Phone speech recognition' : 'Off';
-  const needPass = (ui.aiKey && !ui.ai) || (ui.sttKey && !ui.stt);
+  const pics = ui.pic ? 'OpenAI' : ui.picKey ? 'Needs passcode' : 'Off';
+  const needPass = (ui.aiKey && !ui.ai) || (ui.sttKey && !ui.stt) || (ui.picKey && !ui.pic);
   const sheet = $('#sheet');
   sheet.innerHTML = `<div class="sheet-card" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="sheet-head"><h2>Settings</h2><button class="icon-btn" data-act="close-sheet" aria-label="Close">${icon('close')}</button></div>
@@ -868,8 +970,9 @@ function openSettings() {
     <label class="settings-row"><span class="name">Dark mode</span><span class="switch"><input type="checkbox" id="dark" ${s.theme === 'dark' ? 'checked' : ''}><span></span></span></label>
     <div class="settings-row"><span class="name">Scene writing</span><span class="muted" id="ai-status">${writing}</span></div>
     <div class="settings-row"><span class="name">Transcription</span><span class="muted" id="stt-status">${stt}</span></div>
+    <div class="settings-row"><span class="name">Pictures</span><span class="muted" id="pic-status">${pics}</span></div>
     ${needPass ? `<div class="stack" style="padding:14px 0"><input type="password" id="pass" placeholder="Passcode" autocomplete="off" aria-label="Passcode"><button class="btn second" data-act="save-pass">Unlock</button></div>` : ''}
-    <p>Your recordings and dreams stay on this phone. When transcription is on, each recording goes to ElevenLabs to become text. When scene writing is on, the words you write or say go to Claude to write the scene and read the dream. Visits and button taps are counted with Umami, without any dream text or audio.</p>
+    <p>Your recordings and dreams stay on this phone. When transcription is on, each recording goes to ElevenLabs to become text. When scene writing is on, the words you write or say go to Claude to write the scene and read the dream. When you tap Make a picture, the words of that dream go to OpenAI, and the picture is kept on this phone. Visits and button taps are counted with Umami, without any dream text or audio.</p>
   </div>`;
   sheet.hidden = false;
 }
@@ -937,6 +1040,8 @@ document.addEventListener('click', (e) => {
     case 'clip-retry': retryClip(b.dataset.night, id); break;
     case 'open': openNight(id); break;
     case 'again': dreamAgain(id); break;
+    case 'pic-make': makePicture(id); break;
+    case 'card': showCard(id, b.dataset.v); break;
     case 'less': case 'more': {
       const v = store.settings.delayMin + (act === 'more' ? 5 : -5);
       store.settings.delayMin = Math.min(45, Math.max(5, v));

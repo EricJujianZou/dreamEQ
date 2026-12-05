@@ -315,6 +315,14 @@ body.has-dock main { padding-bottom: calc(var(--tabs) + 110px + env(safe-area-in
 .recur b { font: 500 14px var(--mono); color: var(--ink-2); }
 .mark { width: 18px; height: 18px; flex: none; color: var(--accent); }
 .entry { padding: 6px 0 22px; }
+.dream-card { margin-top: 20px; }
+.dream-card .btn { padding: 0 12px; }
+.loading.dream-card { padding-top: 8px; }
+.dream-pic { display: block; width: 100%; height: auto; aspect-ratio: 1; object-fit: cover; border-radius: 12px; background: var(--panel); }
+.dream-quote { margin: 0; font-size: 20px; }
+.card-links { display: flex; gap: 20px; }
+.card-note { margin: 8px 0 0; }
+.row-pic { width: 44px; height: 44px; flex: none; border-radius: 8px; object-fit: cover; background: var(--panel); }
 .entry .transcript { font: 400 18px/1.55 var(--serif); margin: 4px 0 0; }
 details.scene-fold summary {
   list-style: none; cursor: pointer; min-height: 44px; display: flex; align-items: center; gap: 6px;

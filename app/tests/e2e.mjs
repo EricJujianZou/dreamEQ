@@ -40,12 +40,23 @@ async function until(fn, ms = 15000, what = 'condition') {
   }
 }
 
-// ---------- mock ElevenLabs speech to text: fails the first call ----------
+// ---------- mock ElevenLabs speech to text (fails the first call) and mock OpenAI images ----------
 const mockCalls = [];
+const imageCalls = [];
+let MOCK_JPEG = ''; // base64, drawn by the browser once it starts
 const mock = http.createServer((req, res) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
   req.on('end', () => {
+    if (req.url === '/v1/images/generations') {
+      imageCalls.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+      // A short wait, so the loading state can be seen.
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ created: 1, data: [{ b64_json: MOCK_JPEG }], usage: { input_tokens: 60, output_tokens: 1056, total_tokens: 1116 } }));
+      }, 900);
+      return;
+    }
     const body = Buffer.concat(chunks).toString('latin1');
     const model = body.match(/name="model_id"\r\n\r\n([^\r]+)/)?.[1] || '';
     const file = body.match(/name="file"; filename="([^"]+)"/)?.[1] || '';
@@ -60,7 +71,7 @@ await new Promise((r) => mock.listen(PORT_MOCK, '127.0.0.1', r));
 const data = await mkdtemp(path.join(os.tmpdir(), 'dream-e2e-'));
 const procs = [];
 function startServer(port, extra) {
-  const env = { ...process.env, ANTHROPIC_API_KEY: '', ELEVENLABS_API_KEY: '', DREAM_PASSCODE: '', DREAM_PORT: String(port), DREAM_STATIC: path.join(APP, 'web'), DREAM_DATA: data, ...extra };
+  const env = { ...process.env, ANTHROPIC_API_KEY: '', ELEVENLABS_API_KEY: '', OPENAI_API_KEY: '', DREAM_PASSCODE: '', DREAM_PORT: String(port), DREAM_STATIC: path.join(APP, 'web'), DREAM_DATA: data, ...extra };
   const p = spawn(process.execPath, [path.join(APP, 'server/server.mjs')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   p.stdout.on('data', (d) => { log += d; });
@@ -69,14 +80,40 @@ function startServer(port, extra) {
   procs.push(p);
   return until(async () => (await fetch(`http://127.0.0.1:${port}/dream/api/health`).then((r) => r.ok).catch(() => false)), 10000, `server ${port}`);
 }
-await startServer(PORT_A, { ELEVENLABS_API_KEY: 'test-key', DREAM_PASSCODE: PASS, DREAM_STT_URL: `http://127.0.0.1:${PORT_MOCK}/v1/speech-to-text` });
+await startServer(PORT_A, {
+  ELEVENLABS_API_KEY: 'test-key', DREAM_PASSCODE: PASS, DREAM_STT_URL: `http://127.0.0.1:${PORT_MOCK}/v1/speech-to-text`,
+  OPENAI_API_KEY: 'test-openai', DREAM_IMAGE_URL: `http://127.0.0.1:${PORT_MOCK}/v1/images/generations`,
+});
 await startServer(PORT_B, {});
 const A = `http://127.0.0.1:${PORT_A}/dream/`;
 const B = `http://127.0.0.1:${PORT_B}/dream/`;
 
 const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
 let failed = null;
+// Rows in the clip store (voice clips and pictures) of one page.
+const idbAll = (pg) => pg.evaluate(() => new Promise((res, rej) => {
+  const r = indexedDB.open('dream-clips', 1);
+  r.onupgradeneeded = () => r.result.createObjectStore('clips', { keyPath: 'id' });
+  r.onsuccess = () => { const q = r.result.transaction('clips').objectStore('clips').getAll(); q.onsuccess = () => { res(q.result.map((x) => ({ id: x.id, size: x.bytes.byteLength, mime: x.mime }))); r.result.close(); }; };
+  r.onerror = () => rej(r.error);
+}));
 try {
+  // A real JPEG for the mock OpenAI answer, drawn by the browser.
+  const tmp = await browser.newPage();
+  MOCK_JPEG = await tmp.evaluate(() => {
+    const c = Object.assign(document.createElement('canvas'), { width: 256, height: 256 });
+    const g = c.getContext('2d');
+    const grad = g.createLinearGradient(0, 0, 256, 256);
+    grad.addColorStop(0, '#1b2440');
+    grad.addColorStop(1, '#6a7fa8');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 256, 256);
+    for (let i = 0; i < 40; i++) { g.fillStyle = `hsl(${i * 9}, 40%, ${30 + (i % 5) * 8}%)`; g.beginPath(); g.arc((i * 37) % 256, (i * 71) % 256, 6 + (i % 7) * 3, 0, 7); g.fill(); }
+    return c.toDataURL('image/jpeg', 0.85).split(',')[1];
+  });
+  await tmp.close();
+  assert.ok(Buffer.from(MOCK_JPEG, 'base64').length > 2000, 'the mock picture is a real JPEG');
+
   // ---------- API: keyed routes are closed without a key ----------
   for (const r of ['scene', 'analyze']) {
     const res = await fetch(`${B}api/${r}`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dream-pass': PASS }, body: '{"anchor":"sea","transcript":"sea"}' });
@@ -84,15 +121,24 @@ try {
   }
   assert.equal((await fetch(`${B}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(2000) })).status, 503, 'transcribe without key');
   assert.equal((await fetch(`${A}api/transcribe`, { method: 'POST', headers: { 'content-type': 'audio/webm' }, body: Buffer.alloc(2000) })).status, 401, 'transcribe without passcode');
+  const picBody = JSON.stringify({ text: MOCK_TEXT });
+  assert.equal((await fetch(`${B}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dream-pass': PASS }, body: picBody })).status, 503, 'picture without key');
+  assert.equal((await fetch(`${A}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: picBody })).status, 401, 'picture without passcode');
+  assert.equal((await fetch(`${A}api/picture`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-dream-pass': PASS }, body: '{"text":"  "}' })).status, 400, 'picture with no words');
+  assert.equal((await fetch(`${A}api/picture`)).status, 405, 'picture is POST only');
+  assert.equal(imageCalls.length, 0, 'no call reached OpenAI');
   const hb = await (await fetch(`${B}api/health`)).json();
-  assert.deepEqual([hb.ai, hb.stt], [false, false]);
+  assert.deepEqual([hb.ai, hb.stt, hb.pic], [false, false, false]);
   const ha = await (await fetch(`${A}api/health`, { headers: { 'x-dream-pass': PASS } })).json();
-  assert.deepEqual([ha.ai, ha.stt, ha.pass], [false, true, true]);
+  assert.deepEqual([ha.ai, ha.stt, ha.pic, ha.pass], [false, true, true, true]);
+  assert.match(procs[0].log(), /pictures on \(gpt-image-2\.6-sunburst\)/, 'server A logs that pictures are on');
+  assert.match(procs[1].log(), /pictures off/, 'server B logs that pictures are off');
+  assert.doesNotMatch(procs[0].log() + procs[1].log(), /test-openai|test-key/, 'no key in the logs');
   const word = await fetch(`${B}api/word?text=${encodeURIComponent('the sea')}`);
   assert.equal(word.status, 200);
   assert.equal(word.headers.get('content-type'), 'audio/wav');
   assert.equal(Buffer.from(await word.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
-  step('scene, analyze and transcribe answer 503 with no key; transcribe answers 401 with no passcode; the word endpoint returns a WAV');
+  step('scene, analyze, transcribe and picture answer 503 with no key and 401 with no passcode; the word endpoint returns a WAV; the start log says if pictures are on');
 
   // ---------- Part 1: no keys, the phone fallbacks ----------
   const ctx = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
@@ -115,12 +161,7 @@ try {
   };
   const store = () => page.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')));
   const playing = () => page.evaluate(() => [...document.querySelectorAll('audio')].filter((a) => !a.paused).map((a) => `${a.id}:${a.src.slice(0, 5)}`));
-  const idbClips = () => page.evaluate(() => new Promise((res, rej) => {
-    const r = indexedDB.open('dream-clips', 1);
-    r.onupgradeneeded = () => r.result.createObjectStore('clips', { keyPath: 'id' });
-    r.onsuccess = () => { const q = r.result.transaction('clips').objectStore('clips').getAll(); q.onsuccess = () => { res(q.result.map((x) => ({ id: x.id, size: x.bytes.byteLength, mime: x.mime }))); r.result.close(); }; };
-    r.onerror = () => rej(r.error);
-  }));
+  const idbClips = () => idbAll(page);
   const record = async (sel) => {
     await page.locator(sel).click();
     await until(() => page.locator(`${sel}.on`).count(), 5000, 'recording to start');
@@ -137,6 +178,7 @@ try {
   await page.locator('#open-settings').click();
   assert.equal(await page.locator('#ai-status').textContent(), 'Templates on this phone');
   assert.equal(await page.locator('#stt-status').textContent(), 'Phone speech recognition');
+  assert.equal(await page.locator('#pic-status').textContent(), 'Off');
   await page.locator('#demo').check({ force: true });
   await measure('Settings sheet');
   await page.locator('[data-act="close-sheet"]').click();
@@ -268,8 +310,13 @@ try {
   await record('.entry .rec.sm');
   await until(async () => (await page.locator('.entry .clip').count()) === 2, 8000, 'the voice note clip');
   assert.ok(await page.locator('.entry [data-act="again"]').isVisible());
+  // With no OpenAI key there is no picture button, and the words card still works.
+  assert.equal(await page.locator('.entry [data-act="pic-make"]').count(), 0, 'no picture button when pictures are off');
+  await page.locator('.entry [data-act="card"][data-v="words"]').click();
+  assert.ok((await page.locator('.entry .dream-quote').textContent()).includes('I was walking by the sea'));
+  assert.equal(await page.locator('.entry [data-act="pic-make"]').count(), 0);
   await measure('Journal with an entry open');
-  step('the journal entry shows the fragment, takes typing and a voice note, and labels the local tags');
+  step('the journal entry shows the fragment, takes typing and a voice note, labels the local tags, and shows the words as a quote with no picture button');
 
   // A reload keeps every entry and every clip.
   await page.reload();
@@ -354,6 +401,53 @@ try {
   assert.equal(await p2.locator('.entry .clip-text').inputValue(), MOCK_TEXT);
   assert.equal(await p2.locator('.entry .clip .source').count(), 0, 'no fallback label on ElevenLabs text');
   step(`a failed upload keeps the clip; after a reload it retries and ElevenLabs text arrives (mock saw model_id scribe_v3, file ${mockCalls[1].file}, xi-api-key)`);
+
+  // ---------- Dream picture through the server, with a mock OpenAI ----------
+  const measure2 = async (screen) => {
+    const w = await p2.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+    widths.push([screen, w]);
+    assert.ok(w <= W, `${screen} is ${w}px wide`);
+  };
+  const picShown = (sel) => p2.evaluate((s) => { const img = document.querySelector(s); return Boolean(img && img.complete && img.naturalWidth > 0); }, sel);
+  assert.equal(imageCalls.length, 0, 'no picture is made without a tap');
+  const fitButtons = await p2.evaluate(() => [...document.querySelectorAll('.entry .dream-card .btn')].map((b) => ({ text: b.textContent.trim(), over: b.scrollWidth > b.clientWidth, h: Math.round(b.getBoundingClientRect().height) })));
+  assert.deepEqual(fitButtons.map((b) => b.text), ['Make a picture', 'Show my words']);
+  assert.ok(fitButtons.every((b) => !b.over && b.h <= 52), `the two card buttons fit on one line at 390px: ${JSON.stringify(fitButtons)}`);
+  await measure2('Journal entry with the picture buttons');
+  await p2.locator('.entry .btn[data-act="pic-make"]').click();
+  await until(() => p2.locator('.entry .dream-card.loading').count(), 3000, 'the picture loading bar');
+  assert.equal(await p2.locator('.entry .dream-card.loading p').textContent(), 'Making the picture');
+  await until(() => picShown('.entry img.dream-pic'), 15000, 'the picture in the entry');
+  assert.equal(imageCalls.length, 1);
+  const call = imageCalls[0];
+  assert.equal(call.headers.authorization, 'Bearer test-openai');
+  assert.equal(call.headers['x-dream-pass'], undefined, 'the passcode is not sent on');
+  assert.equal(call.headers.cookie, undefined);
+  assert.deepEqual(Object.keys(call.body).sort(), ['model', 'n', 'output_compression', 'output_format', 'prompt', 'quality', 'size'], 'only the picture settings and the prompt, no user field');
+  assert.deepEqual([call.body.model, call.body.n, call.body.size, call.body.output_format], ['gpt-image-2.6-sunburst', 1, '1024x1024', 'jpeg']);
+  assert.ok(call.body.prompt.endsWith(`: ${MOCK_TEXT}`), 'the prompt ends with the dream text');
+  assert.doesNotMatch(call.body.prompt.slice(0, -MOCK_TEXT.length), /dream|@|https?:|testpass/i, 'the style line holds no app name, email, link or passcode');
+  const pn = (await store2()).nights.find((n) => n.pic);
+  assert.deepEqual([pn.pic.id, pn.card], [`pic-${pn.id}`, 'picture']);
+  const picRow = (await idbAll(p2)).find((r) => r.id === pn.pic.id);
+  assert.ok(picRow && picRow.size > 2000 && picRow.mime === 'image/jpeg', 'the picture is kept in the clip store on the phone');
+  assert.ok(await picShown('#dream-list img.row-pic'), 'the past nights row shows a small copy');
+  await measure2('Journal entry with a dream picture');
+  // It stays after a reload, and the words are one tap away.
+  await p2.reload();
+  await p2.waitForLoadState('networkidle');
+  await p2.locator('.tab[data-tab="journal"]').click();
+  await until(() => picShown('#dream-list img.row-pic'), 5000, 'the row picture after a reload');
+  await p2.locator('#dream-list [data-act="open"]').first().click();
+  await until(() => picShown('.entry img.dream-pic'), 5000, 'the entry picture after a reload');
+  await p2.locator('.entry [data-act="card"][data-v="words"]').click();
+  assert.equal(await p2.locator('.entry .dream-quote').textContent(), MOCK_TEXT);
+  assert.equal(await p2.locator('.entry img.dream-pic').count(), 0);
+  assert.equal(await p2.locator('#dream-list img.row-pic').count(), 0);
+  await p2.locator('.entry [data-act="card"][data-v="picture"]').click();
+  await until(() => picShown('.entry img.dream-pic'), 5000, 'the picture again');
+  assert.equal(imageCalls.length, 1, 'switching cards makes no new picture');
+  step(`a tap on Make a picture sends only the dream text and a style line to OpenAI (mock), shows the picture, keeps it on the phone after a reload, and "Show my words instead" swaps it for a quote`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx2.close();
 } catch (err) {

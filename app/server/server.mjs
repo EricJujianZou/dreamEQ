@@ -31,6 +31,10 @@ const ELEVEN = process.env.ELEVENLABS_API_KEY || '';
 const STT_MODEL = process.env.DREAM_STT_MODEL || 'scribe_v3';
 const STT_URL = process.env.DREAM_STT_URL || 'https://api.elevenlabs.io/v1/speech-to-text';
 const CLIP_LIMIT = 16_000_000; // 2 minutes of phone audio is about 1 to 2 MB
+// Dream pictures with the OpenAI Images API. Only made when the user taps.
+const OPENAI = process.env.OPENAI_API_KEY || '';
+const IMAGE_MODEL = process.env.DREAM_IMAGE_MODEL || 'gpt-image-2.6-sunburst';
+const IMAGE_URL = process.env.DREAM_IMAGE_URL || 'https://api.openai.com/v1/images/generations';
 
 const SCENE_SYSTEM = `You write a scene that one person will hear tonight as they fall asleep, so that it may come back in a dream.
 The scene is built around ONE anchor: a single place, thing or person, such as a mountain, the sea, a house or a named person.
@@ -181,6 +185,39 @@ async function transcribe(audio, contentType) {
   return { text: String(out.text || '').trim().slice(0, 8000), language: out.language_code || null, source: 'elevenlabs' };
 }
 
+// One picture of a dream. The request holds only the style line and the
+// dream text: no name, no email, no app name and no user id. The style line
+// does not use the word "dream" because that is also the app's name.
+const PICTURE_STYLE = 'A soft painting of the scene below, as a person remembers it just after waking. Muted night colors, gentle light, a little hazy, a little strange. No words, letters, captions or frames.';
+
+async function picture(text) {
+  const r = await fetch(IMAGE_URL, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${OPENAI}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model: IMAGE_MODEL,
+      prompt: `${PICTURE_STYLE}\n\nWhat they remember, in their own words: ${text}`,
+      size: '1024x1024',
+      quality: 'medium',
+      output_format: 'jpeg',
+      output_compression: 80,
+      n: 1,
+    }),
+    signal: AbortSignal.timeout(85_000), // nginx gives up at 90 seconds
+  });
+  if (!r.ok) {
+    const detail = (await r.text().catch(() => '')).slice(0, 200);
+    const status = r.status === 401 || r.status === 403 ? 503 : r.status === 429 ? 429 : r.status === 400 ? 422 : 502;
+    throw Object.assign(new Error(`image ${r.status} ${detail}`), { status });
+  }
+  const out = await r.json();
+  const jpeg = Buffer.from(String(out.data?.[0]?.b64_json || ''), 'base64');
+  if (jpeg.length < 500) throw Object.assign(new Error('image empty'), { status: 502 });
+  const u = out.usage || {};
+  console.log(new Date().toISOString(), 'picture', IMAGE_MODEL, `${jpeg.length} bytes`, `tokens in ${u.input_tokens ?? '?'} out ${u.output_tokens ?? '?'}`);
+  return jpeg;
+}
+
 const clean = (v, max) => String(v || '').replace(/\s+/g, ' ').trim().slice(0, max);
 const tidy = (arr) => [...new Set((arr || []).map((t) => clean(t, 40).toLowerCase()).filter(Boolean))].slice(0, 6);
 
@@ -223,7 +260,18 @@ const server = http.createServer(async (req, res) => {
   const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
   try {
     if (url.pathname === '/dream/api/health') {
-      return send(res, 200, { ai: Boolean(client && PASS), stt: Boolean(ELEVEN && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+      return send(res, 200, { ai: Boolean(client && PASS), stt: Boolean(ELEVEN && PASS), pic: Boolean(OPENAI && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+    }
+    if (url.pathname === '/dream/api/picture') {
+      if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
+      if (!OPENAI || !PASS) return send(res, 503, { error: 'no_key' });
+      if (!passOk(req.headers['x-dream-pass'])) return send(res, 401, { error: 'passcode' });
+      if (!allowed(ip)) return send(res, 429, { error: 'slow down' });
+      const text = clean((await readBody(req)).text, 3000);
+      if (!text) return send(res, 400, { error: 'empty' });
+      const jpeg = await picture(text);
+      res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' });
+      return res.end(jpeg);
     }
     if (url.pathname === '/dream/api/transcribe') {
       if (req.method !== 'POST') return send(res, 405, { error: 'post only' });
@@ -280,5 +328,5 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '127.0.0.1', () => {
-  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && PASS ? 'on' : 'off'}, model ${MODEL}, speech to text ${ELEVEN && PASS ? `on (${STT_MODEL})` : 'off'}`);
+  console.log(`dream api on 127.0.0.1:${PORT}, ai ${client && PASS ? 'on' : 'off'}, model ${MODEL}, speech to text ${ELEVEN && PASS ? `on (${STT_MODEL})` : 'off'}, pictures ${OPENAI && PASS ? `on (${IMAGE_MODEL})` : 'off'}`);
 });
