@@ -58,30 +58,57 @@
     </dl>
   </section>
 
-  <section class="player" aria-label="Replay">
-    <div class="deck">
-      <button class="btn play" type="button" id="play" disabled>
-        <svg class="ic"><use href="#i-play"/></svg><span>Play the night</span>
-      </button>
-      <button class="btn icon" type="button" id="restart" aria-label="Back to lights out" disabled><svg class="ic"><use href="#i-restart"/></svg></button>
-      <button class="btn icon" type="button" id="sound" aria-label="Sound on" aria-pressed="true" disabled><svg class="ic"><use href="#i-sound"/></svg></button>
-    </div>
-    <div class="readout" aria-live="off">
-      <div class="clock">
-        <span class="big" id="clock">00:38</span>
-        <span class="small" id="since">Lights out</span>
-      </div>
-      <div class="stage">
-        <span class="big" id="stage-model">Awake</span>
-        <span class="small">Model. Scorer: <b id="stage-human">Awake</b></span>
-      </div>
-    </div>
+  <section class="player" aria-label="Replay of the night">
+    <div class="scope">
+      <figure class="head" aria-label="Sensor position: one channel, forehead (Fpz) to crown (Cz)">
+        <svg viewBox="0 0 132 140" aria-hidden="true">
+          <path class="skull" d="M57 28 L66 15 L75 28"/>
+          <path class="skull" d="M15 68 q-7 2 -7 10 q0 8 7 10 M117 68 q7 2 7 10 q0 8 -7 10"/>
+          <circle class="skull" cx="66" cy="78" r="52"/>
+          <g class="site">
+            <circle cx="47" cy="34" r="3.2"/><circle cx="85" cy="34" r="3.2"/>
+            <circle cx="30" cy="50" r="3.2"/><circle cx="48" cy="54" r="3.2"/><circle cx="66" cy="55" r="3.2"/><circle cx="84" cy="54" r="3.2"/><circle cx="102" cy="50" r="3.2"/>
+            <circle cx="22" cy="78" r="3.2"/><circle cx="44" cy="78" r="3.2"/><circle cx="88" cy="78" r="3.2"/><circle cx="110" cy="78" r="3.2"/>
+            <circle cx="30" cy="106" r="3.2"/><circle cx="48" cy="102" r="3.2"/><circle cx="66" cy="101" r="3.2"/><circle cx="84" cy="102" r="3.2"/><circle cx="102" cy="106" r="3.2"/>
+            <circle cx="52" cy="124" r="3.2"/><circle cx="80" cy="124" r="3.2"/>
+          </g>
+          <path class="pair" d="M66 31 V78"/>
+          <circle class="used" cx="66" cy="31" r="5.5"/>
+          <circle class="used" cx="66" cy="78" r="5.5"/>
+          <text x="75" y="35">Fpz</text>
+          <text x="75" y="82">Cz</text>
+        </svg>
+        <figcaption>1 channel, forehead to crown</figcaption>
+      </figure>
 
-    <figure class="trace">
-      <figcaption>Forehead EEG</figcaption>
-      <div class="cue-flag" id="cue-flag"><svg class="ic"><use href="#i-cue"/></svg><span>Cue</span></div>
-      <canvas id="trace" aria-label="EEG trace of the last 5 minutes"></canvas>
-    </figure>
+      <div class="state" aria-live="off">
+        <span class="stage-now" id="stage-model">Awake</span>
+        <span class="small">Model. Scorer: <b id="stage-human">Awake</b></span>
+        <span class="clock-now" id="clock">12:38 am</span>
+        <span class="small" id="since">Lights out</span>
+        <div class="deck">
+          <button class="btn play" type="button" id="play" disabled>
+            <svg class="ic"><use href="#i-play"/></svg><span>Play the night</span>
+          </button>
+          <button class="btn icon" type="button" id="restart" aria-label="Back to lights out" disabled><svg class="ic"><use href="#i-restart"/></svg></button>
+          <button class="btn icon" type="button" id="sound" aria-label="Sound on" aria-pressed="true" disabled><svg class="ic"><use href="#i-sound"/></svg></button>
+        </div>
+      </div>
+
+      <div class="bands" aria-label="Brain rhythms, share of the signal over the last 2 minutes">
+        <div class="band" data-band="0"><span class="bn">Delta</span><span class="hz">0.5 to 4 Hz</span><span class="bar"><i></i></span><span class="bp">&nbsp;</span></div>
+        <div class="band" data-band="1"><span class="bn">Theta</span><span class="hz">4 to 8 Hz</span><span class="bar"><i></i></span><span class="bp">&nbsp;</span></div>
+        <div class="band" data-band="2"><span class="bn">Alpha</span><span class="hz">8 to 12 Hz</span><span class="bar"><i></i></span><span class="bp">&nbsp;</span></div>
+        <div class="band" data-band="3"><span class="bn">Sigma</span><span class="hz">12 to 16 Hz</span><span class="bar"><i></i></span><span class="bp">&nbsp;</span></div>
+        <div class="band" data-band="4"><span class="bn">Beta</span><span class="hz">16 to 30 Hz</span><span class="bar"><i></i></span><span class="bp">&nbsp;</span></div>
+      </div>
+
+      <figure class="raw">
+        <figcaption>Forehead EEG, 4 seconds</figcaption>
+        <div class="cue-flag" id="cue-flag"><svg class="ic"><use href="#i-cue"/></svg><span>Cue</span></div>
+        <canvas id="trace" aria-label="4 seconds of the forehead EEG at this moment of the night"></canvas>
+      </figure>
+    </div>
 
     <div class="loading" id="loading" role="status">
       <span class="track"><span></span></span>
@@ -89,21 +116,25 @@
     </div>
 
     <div class="timeline" id="timeline" role="slider" tabindex="0" aria-label="Time in the night" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+      <div class="lane-name"><span>Brain rhythms</span><span class="sub-name">0.5 to 30 Hz</span></div>
       <div class="lane-name"><span>Human scorer</span></div>
-      <div class="lane-name"><span>Model</span><span class="note" id="agree"></span></div>
+      <div class="lane-name"><span>Model</span></div>
       <div class="lane-name"><span>Cues with EEG</span></div>
-      <div class="lane-name"><span>Clock: the app today</span><span id="late-name">Clock: late window, not built</span></div>
+      <div class="lane-name"><span>Cues by the clock</span></div>
       <canvas id="lanes" aria-hidden="true"></canvas>
     </div>
 
-    <ul class="legend" aria-label="Key">
-      <li><i class="sw awake"></i>Awake</li>
-      <li><i class="sw rem"></i>REM</li>
-      <li><i class="sw light"></i>Light</li>
-      <li><i class="sw deep"></i>Deep</li>
-      <li><i class="tick hit"></i>Cue in REM</li>
-      <li><i class="tick miss"></i>Cue outside REM</li>
-    </ul>
+    <div class="foot">
+      <ul class="legend" aria-label="Key">
+        <li><i class="sw awake"></i>Awake</li>
+        <li><i class="sw rem"></i>REM</li>
+        <li><i class="sw light"></i>Light</li>
+        <li><i class="sw deep"></i>Deep</li>
+        <li><i class="tick hit"></i>Cue in REM</li>
+        <li><i class="tick miss"></i>Cue outside REM</li>
+      </ul>
+      <span class="note" id="agree"></span>
+    </div>
   </section>
 
   <details class="about" id="about">

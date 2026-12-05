@@ -4,15 +4,14 @@
   'use strict';
 
   const PLAY_SECONDS = 75;
-  const TRACE_WINDOW_S = 300; // the trace shows the last 5 minutes of the night
-  const TRACE_RANGE_UV = 75; // half the trace height, in microvolts; bigger waves are clipped
+  const TRACE_RANGE_UV = 90; // half the raw window's height, in microvolts; bigger waves are clipped
   const STAGES = {
-    W: { name: 'Awake', row: 0, color: 'awake' },
-    R: { name: 'REM', row: 1, color: 'accent' },
-    1: { name: 'Light', row: 2, color: 'light' },
-    2: { name: 'Light', row: 2, color: 'light' },
-    3: { name: 'Deep', row: 3, color: 'deep' },
-    '-': { name: 'Not scored', row: -1, color: null },
+    W: { name: 'Awake', long: 'Awake', row: 0, color: 'awake' },
+    R: { name: 'REM', long: 'REM', row: 1, color: 'accent' },
+    1: { name: 'Light', long: 'Light sleep', row: 2, color: 'light' },
+    2: { name: 'Light', long: 'Light sleep', row: 2, color: 'light' },
+    3: { name: 'Deep', long: 'Deep sleep', row: 3, color: 'deep' },
+    '-': { name: 'Not scored', long: 'Not scored', row: -1, color: null },
   };
 
   const $ = (s) => document.querySelector(s);
@@ -22,15 +21,20 @@
     play: $('#play'), restart: $('#restart'), sound: $('#sound'),
     clock: $('#clock'), since: $('#since'), stageModel: $('#stage-model'), stageHuman: $('#stage-human'),
     flag: $('#cue-flag'), trace: $('#trace'), lanes: $('#lanes'), timeline: $('#timeline'),
-    loading: $('#loading'), agree: $('#agree'), about: $('#about'), lateName: $('#late-name'),
+    loading: $('#loading'), agree: $('#agree'), about: $('#about'),
   };
+  const bandEls = Array.from(document.querySelectorAll('.band')).map((b) => ({ bar: b.querySelector('.bar i'), pct: b.querySelector('.bp') }));
   const names = Array.from(document.querySelectorAll('.lane-name'));
   const COMPACT = window.matchMedia('(max-width: 760px), (max-height: 820px)');
 
   let D = null; // the night
   let n = 0; // number of 30-second periods
   let nightS = 0; // length of the replay in night seconds
-  let trace = null; // Int8Array of min,max pairs
+  let raw = null; // Int8Array, RAW samples for every 30-second period
+  let rawLen = 0;
+  let bands = null; // Uint8Array, 5 band percentages for every period
+  let spec = null; // canvas holding the night's spectrogram, one pixel per period and half hertz
+  let shownK = -1;
   let t = 0; // playhead, night seconds after lights out
   let playing = false;
   let lastFrame = 0;
@@ -79,9 +83,10 @@
     D = data;
     n = D.human.length;
     nightS = n * D.night.periodS;
-    const bin = atob(D.trace.minmax);
-    trace = new Int8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) trace[i] = (bin.charCodeAt(i) << 24) >> 24;
+    const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    raw = new Int8Array(bytes(D.brain.raw.data).buffer);
+    rawLen = D.brain.raw.seconds * D.brain.raw.sfreq;
+    bands = bytes(D.brain.bandPct);
 
     const s = D.stats;
     const app = D.rule.appClock, late = D.rule.lateClock;
@@ -99,10 +104,11 @@
     units(document.querySelector('[data-units="eeg"]'), D.cues);
     units(document.querySelector('[data-units="app"]'), D.clock.app.cues);
     units(document.querySelector('[data-units="late"]'), D.clock.late.cues);
-    els.agree.textContent = `matches the scorer ${pct(s.live.agree4)} of the night`;
+    els.agree.textContent = `Model matches the scorer ${pct(s.live.agree4)} of the night`;
     els.timeline.setAttribute('aria-valuemax', String(Math.round(nightS / 60)));
 
     readColors();
+    spec = specImage(bytes(D.brain.spec.data), D.brain.spec.rows);
     els.loading.hidden = true;
     [els.play, els.restart, els.sound].forEach((b) => { b.disabled = false; });
     resize();
@@ -132,33 +138,66 @@
     return ctx;
   }
 
+  const hex = (c) => {
+    const m = c.replace('#', '');
+    return [0, 2, 4].map((i) => parseInt(m.slice(i, i + 2), 16));
+  };
+
+  // The night's spectrogram as one pixel per 30-second period and half hertz, low frequencies at the bottom.
+  // Dark is weak, light is strong; one grey ramp, so no colour has to be learned.
+  function specImage(data, rows) {
+    const cv = document.createElement('canvas');
+    cv.width = n;
+    cv.height = rows;
+    const ctx = cv.getContext('2d');
+    const img = ctx.createImageData(n, rows);
+    const lo = hex(C.panel), hi = hex(C.ink);
+    for (let k = 0; k < n; k++) {
+      for (let r = 0; r < rows; r++) {
+        const v = Math.pow(data[k * rows + r] / 255, 1.25);
+        const o = ((rows - 1 - r) * n + k) * 4;
+        for (let c = 0; c < 3; c++) img.data[o + c] = Math.round(lo[c] + (hi[c] - lo[c]) * v);
+        img.data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    return cv;
+  }
+
   function resize() {
     if (!D) return;
-    const phone = window.matchMedia('(max-width: 760px)').matches;
-    const short = COMPACT.matches; // phones and short laptop screens get lower lanes
-    const name = 18, hyp = short ? 44 : 56, cue = phone ? 18 : 20, gap = phone ? 10 : 12, axis = 22;
+    const w = els.timeline.clientWidth;
+    const stacked = w < 640; // phones: lane names sit above their lane
+    const short = COMPACT.matches;
+    const side = stacked ? 0 : 132;
+    const name = stacked ? 20 : 0;
+    const sizes = { spec: short ? 52 : 76, hyp: short ? 32 : 44, cue: 18 };
+    const gap = stacked ? 10 : 8, axis = 22;
     const lanes = [];
     let y = 0;
-    for (const kind of ['hyp', 'hyp', 'cue', 'cue']) {
-      const h = kind === 'hyp' ? hyp : cue;
-      lanes.push({ kind, nameTop: y, top: y + name + 4, h });
-      y += name + 4 + h + gap;
+    for (const kind of ['spec', 'hyp', 'hyp', 'cue', 'cue']) {
+      const h = stacked && kind === 'spec' ? 64 : sizes[kind];
+      lanes.push({ kind, nameTop: y, top: y + name, h });
+      y += name + h + gap;
     }
-    const w = els.timeline.clientWidth;
-    layout = { w, lanes, height: y - gap + axis, axisY: y - gap + 15 };
-    lanes.forEach((l, i) => { names[i].style.top = l.nameTop + 'px'; });
-    // The late window's name ends where that window ends, when the lane has room for it.
-    const late = els.lateName, room = w - late.previousElementSibling.offsetWidth - 12 - late.offsetWidth - 2;
-    late.style.marginRight = Math.max(0, Math.min(w - xOf(D.clock.late.window.end), room)) + 'px';
+    els.timeline.classList.toggle('stacked', stacked);
+    layout = { w, x0: side, lw: w - side, lanes, height: y - gap + axis, axisY: y - gap + 16, stacked };
+    lanes.forEach((l, i) => {
+      const s = names[i].style;
+      s.top = (stacked ? l.nameTop : l.top) + 'px';
+      s.height = (stacked ? 18 : l.h) + 'px';
+      s.width = stacked ? 'auto' : side - 12 + 'px';
+    });
     sizeCanvas(els.lanes, w, layout.height);
 
     const tr = els.trace.parentElement;
     sizeCanvas(els.trace, tr.clientWidth, tr.clientHeight);
     buildLanes();
+    shownK = -1;
     draw();
   }
 
-  const xOf = (s) => (s / nightS) * layout.w;
+  const xOf = (s) => layout.x0 + (s / nightS) * layout.lw;
 
   function drawHypno(ctx, stages, lane) {
     const rh = lane.h / 4;
@@ -170,7 +209,7 @@
       const st = STAGES[code];
       if (st && st.row >= 0) {
         ctx.fillStyle = C[st.color];
-        const x0 = (i / n) * layout.w, x1 = (j / n) * layout.w;
+        const x0 = xOf(i * D.night.periodS), x1 = xOf(j * D.night.periodS);
         ctx.fillRect(x0, lane.top + st.row * rh + 1, Math.max(x1 - x0, 0.75), rh - 2);
       }
       i = j;
@@ -194,11 +233,15 @@
     cv.height = Math.round(layout.height * dpr);
     const ctx = cv.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const [human, model, eeg, clock] = layout.lanes;
+    const [sp, human, model, eeg, clock] = layout.lanes;
+    const { x0, lw } = layout;
 
-    // lane grounds
     ctx.fillStyle = C.panel;
-    for (const l of layout.lanes) ctx.fillRect(0, l.top, layout.w, l.h);
+    for (const l of layout.lanes.slice(1)) ctx.fillRect(x0, l.top, lw, l.h);
+
+    // the spectrogram, stretched over the night
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(spec, x0, sp.top, lw, sp.h);
 
     // the two clock windows: the app today, and the late window that is not built
     ctx.fillStyle = C.line;
@@ -209,16 +252,16 @@
     ctx.textBaseline = 'alphabetic';
     const [hh, mm] = D.night.lightsOff.split(':').map(Number);
     const first = 3600 - ((hh * 3600 + mm * 60) % 3600);
-    const phone = layout.w < 560;
+    const narrow = lw < 560;
     for (let s = first, k = 0; s < nightS; s += 3600, k++) {
       const x = xOf(s);
       ctx.fillStyle = C.line;
       ctx.fillRect(x, human.top, 1, clock.top + clock.h - human.top);
-      if (phone && k % 2 === 1) continue;
+      if (narrow && k % 2 === 1) continue;
       ctx.fillStyle = C['ink-faint'];
       const label = clockAt(s, false);
       const tw = ctx.measureText(label).width;
-      ctx.fillText(label, Math.min(Math.max(x - tw / 2, 0), layout.w - tw), layout.axisY);
+      ctx.fillText(label, Math.min(Math.max(x - tw / 2, x0), layout.w - tw), layout.axisY);
     }
 
     drawHypno(ctx, D.human, human);
@@ -226,6 +269,15 @@
     drawTicks(ctx, D.cues, eeg);
     drawTicks(ctx, D.clock.app.cues, clock);
     drawTicks(ctx, D.clock.late.cues, clock);
+
+    // name each clock window where it sits: the app's after its window, the late one before its window
+    ctx.fillStyle = C['ink-soft'];
+    ctx.textBaseline = 'middle';
+    const cy = clock.top + clock.h / 2 + 1;
+    ctx.fillText('the app today', xOf(D.clock.app.window.end) + 6, cy);
+    const late = 'late window, not built';
+    ctx.fillText(late, xOf(D.clock.late.window.start) - 6 - ctx.measureText(late).width, cy);
+    ctx.textBaseline = 'alphabetic';
     lanesStatic = cv;
   }
 
@@ -235,9 +287,9 @@
     ctx.clearRect(0, 0, w, height);
     ctx.drawImage(lanesStatic, 0, 0, w, height);
     const x = xOf(t);
-    const top = lanes[0].top, bottom = lanes[3].top + lanes[3].h;
+    const top = lanes[0].top, bottom = lanes[4].top + lanes[4].h;
     // the part of the night still to come sits back
-    ctx.globalAlpha = 0.55;
+    ctx.globalAlpha = 0.5;
     ctx.fillStyle = C.ground;
     ctx.fillRect(x, top - 1, w - x, bottom - top + 2);
     ctx.globalAlpha = 1;
@@ -245,60 +297,61 @@
     ctx.fillStyle = C.ink;
     ctx.fillRect(Math.round(x) - 1, top - 6, 2, bottom - top + 6);
     ctx.beginPath();
-    ctx.arc(Math.min(Math.max(x, 6), w - 6), top - 6, 6, 0, Math.PI * 2);
+    ctx.arc(Math.min(Math.max(x, layout.x0 + 6), w - 6), top - 6, 6, 0, Math.PI * 2);
     ctx.fill();
   }
 
-  function drawTrace() {
+  // 4 seconds of the forehead signal from the middle of the current 30-second period, as recorded.
+  function drawTrace(k) {
     const cv = els.trace;
     const ctx = cv.getContext('2d');
     const w = cv.clientWidth, h = cv.clientHeight;
     ctx.clearRect(0, 0, w, h);
-    const mid = h / 2 + 8, half = h / 2 - 22;
-    const bps = D.trace.binsPerS;
-    const scale = (D.trace.clipUv / 127 / TRACE_RANGE_UV) * half;
-    const from = t - TRACE_WINDOW_S;
-    const total = trace.length / 2;
-    const cols = Math.max(1, Math.floor(w));
+    const top = 24, bottom = h - 4;
+    const mid = (top + bottom) / 2, half = (bottom - top) / 2;
+    const uv = D.brain.raw.clipUv / 127;
+    const yOf = (v) => mid - Math.max(-1, Math.min(1, (v * uv) / TRACE_RANGE_UV)) * half;
+    const right = w - 52; // room for the scale bar
     ctx.strokeStyle = C.ink;
-    ctx.globalAlpha = 0.78;
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.25;
+    ctx.lineJoin = 'round';
     ctx.beginPath();
-    for (let x = 0; x < cols; x++) {
-      const a = Math.floor((from + (x / cols) * TRACE_WINDOW_S) * bps);
-      const b = Math.max(a + 1, Math.floor((from + ((x + 1) / cols) * TRACE_WINDOW_S) * bps));
-      if (b <= 0 || a >= total) continue;
-      let lo = 127, hi = -127;
-      for (let k = Math.max(a, 0); k < Math.min(b, total); k++) {
-        if (trace[2 * k] < lo) lo = trace[2 * k];
-        if (trace[2 * k + 1] > hi) hi = trace[2 * k + 1];
-      }
-      const y0 = mid - Math.min(hi * scale, half + 10), y1 = mid - Math.max(lo * scale, -half - 10);
-      ctx.moveTo(x + 0.5, y0);
-      ctx.lineTo(x + 0.5, Math.max(y1, y0 + 1));
+    const o = k * rawLen;
+    for (let i = 0; i < rawLen; i++) {
+      const x = (i / (rawLen - 1)) * right;
+      const y = yOf(raw[o + i]);
+      if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
     }
     ctx.stroke();
-    ctx.globalAlpha = 1;
+    // scale: 50 microvolts tall, 1 second wide
+    const bar = (50 / TRACE_RANGE_UV) * half, sx = w - 30;
+    ctx.fillStyle = C['ink-faint'];
+    ctx.fillRect(sx, bottom - bar, 1.5, bar);
+    ctx.fillRect(right - right / 4, bottom - 1.5, right / 4, 1.5);
+    ctx.font = '12px "Public Sans", sans-serif';
+    ctx.fillStyle = C['ink-soft'];
+    ctx.textBaseline = 'middle';
+    ctx.fillText('50', sx + 5, bottom - bar / 2 - 7);
+    ctx.fillText('µV', sx + 5, bottom - bar / 2 + 7);
+    ctx.textBaseline = 'alphabetic';
+    const one = '1 s';
+    ctx.fillText(one, right - right / 8 - ctx.measureText(one).width / 2, bottom - 6);
+  }
 
-    // cues inside the window, as event marks on the record
-    ctx.font = '600 12px "Public Sans", sans-serif';
-    for (const c of D.cues) {
-      if (c.t <= from || c.t > t) continue;
-      const x = ((c.t - from) / TRACE_WINDOW_S) * w;
-      ctx.fillStyle = c.rem ? C.accent : C.miss;
-      ctx.fillRect(x - 1, 30, 2, h - 30);
-      const label = 'Cue';
-      const tw = ctx.measureText(label).width;
-      ctx.fillText(label, Math.min(x + 5, w - tw - 4), 42);
+  function drawBands(k) {
+    for (let b = 0; b < 5; b++) {
+      const v = bands[k * 5 + b];
+      // bar length on a square-root scale, so the small fast bands still move; the number is the plain share
+      bandEls[b].bar.style.transform = `scaleX(${Math.sqrt(v / 100).toFixed(3)})`;
+      bandEls[b].pct.textContent = `${v}%`;
     }
   }
 
-  function updateReadout() {
-    const k = Math.min(n - 1, Math.floor(t / D.night.periodS));
+  function updateReadout(k) {
     els.clock.textContent = clockAt(t);
     els.since.textContent = sinceText(t);
     const m = D.model[k], hu = D.human[k];
-    els.stageModel.textContent = STAGES[m].name;
+    els.stageModel.textContent = STAGES[m].long;
     els.stageModel.dataset.stage = m;
     els.stageHuman.textContent = STAGES[hu].name;
     els.stageHuman.dataset.stage = hu;
@@ -308,9 +361,14 @@
 
   function draw() {
     if (!D || !layout) return;
+    const k = Math.min(n - 1, Math.floor(t / D.night.periodS));
     drawLanes();
-    drawTrace();
-    updateReadout();
+    if (k !== shownK) {
+      drawTrace(k);
+      drawBands(k);
+      shownK = k;
+    }
+    updateReadout(k);
   }
 
   // ---------- cue sound ----------
@@ -405,7 +463,7 @@
   let dragging = false;
   function seekTo(clientX) {
     const r = els.timeline.getBoundingClientRect();
-    t = Math.min(Math.max((clientX - r.left) / r.width, 0), 1) * nightS;
+    t = Math.min(Math.max((clientX - r.left - layout.x0) / layout.lw, 0), 1) * nightS;
     setPlayButton();
     draw();
     if (!scrubbed) { scrubbed = true; track('replay-scrub'); }

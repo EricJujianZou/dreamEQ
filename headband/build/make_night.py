@@ -18,7 +18,8 @@ What it does:
    - app: the cues the phone app plays today (app/web/sound.js cueTimes and SLEEP, with the
      default delay in app/web/app.js).
    - late: a second clock window 5 to 6 hours in. The app does not have it. It is a proposal only.
-5. Writes a small JSON file with a display trace and the source, licence and citation of the data.
+5. Writes a JSON file with a spectrogram, five band strengths and a 4-second raw window for every
+   30-second period, and the source, licence and citation of the data.
 """
 import argparse
 import base64
@@ -73,7 +74,6 @@ SOURCE = {
              '(2000). https://ieeexplore.ieee.org/document/867928/'),
 }
 
-TRACE_BINS_PER_S = 2  # min and max of the display trace for every half second
 XLS_URL = 'https://physionet.org/files/sleep-edfx/1.0.0/SC-subjects.xls'
 
 HUMAN_CODES = {
@@ -155,17 +155,6 @@ def clock_cues(human, start, end, spacing):
               'remMin': sum(human[k] == 'R' for k in ks) * EPOCH_S / 60,
               'min': len(ks) * EPOCH_S / 60}
     return {'cues': cues, 'window': window}
-
-
-def trace(eeg_volts):
-    x = mne.filter.filter_data(eeg_volts * 1e6, SFREQ, 0.3, 30, verbose='error')
-    clip = float(np.ceil(np.percentile(np.abs(x), 99.9) / 10) * 10)
-    per = SFREQ // TRACE_BINS_PER_S
-    bins = x[: len(x) // per * per].reshape(-1, per)
-    pairs = np.stack([bins.min(axis=1), bins.max(axis=1)], axis=1).ravel()
-    q = np.clip(np.round(pairs / clip * 127), -127, 127).astype(np.int8)
-    return {'binsPerS': TRACE_BINS_PER_S, 'clipUv': clip,
-            'minmax': base64.b64encode(q.tobytes()).decode('ascii')}
 
 
 # The brain rhythms shown on the page: YASA's default band edges, in Hz.

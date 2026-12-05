@@ -35,14 +35,18 @@ Two runs give the same file.
 
 - It keeps the night from lights out (from the study's SC-subjects.xls) to 30 minutes after the last sleep period.
 - Human stages come from the study's scoring file. Stages 3 and 4 become Deep (N3). Movement time and unscored periods become "-".
-- Model stages are "live style": for each 30-second period, the model sees only the recording up to the end of that period, as a headband would during the night. The first 10 periods are staged as one block. YASA smooths over about 7.5 minutes, centred, so a run over the whole night at once sees about 3.75 minutes ahead. The file keeps that whole-night run too (`modelWholeNight`), for reference only.
+- Model stages are "live style": for each 30-second period, the model sees only the recording up to the end of that period, as a headband would during the night. The first 10 periods are staged as one block. A run over the whole night at once is different: YASA scales its features over the whole night, so the stage of every period depends on the full recording, the hours still to come included. The file keeps that whole-night run too (`modelWholeNight`), for reference only.
 - The cue rule: a cue plays at the start of the next period after 4 model REM periods in a row (2 minutes). It plays again every 6 periods (3 minutes) while the model still says REM. A cue counts as in REM when the human scorer marked REM for the period in which it plays.
 - The clock rules. The build makes two clock-only schedules and scores them apart:
   - The app today: the rule in `app/web/sound.js`. After a delay from the Start sleep tap, the app plays 10 cues, 1 every 3 minutes for 30 minutes. The build uses the app's default delay, 15 minutes, and counts it from lights out. So the cues play from 15 to 42 minutes after lights out. These cues aim at the short dreams of sleep onset, not at REM.
   - The late window (not in the app): a cue every 3 minutes from 5 to 6 hours after lights out, aimed at the long REM periods of late night. This is a proposal. The app does not do it.
   - In `data/night.json`, the two schedules are `clock.app` and `clock.late`. Each has its cues and its window, with the minutes of human-scored REM in that window.
 - Agreement: share of scored periods where model and human match, with 4 stages (N1 and N2 together as Light) and with 5 stages, and Cohen's kappa for 5 stages.
-- The EEG trace: channel Fpz-Cz, filtered 0.3 to 30 Hz, one minimum and one maximum per half second, stored as base64 int8.
+- The brain view, all from channel Fpz-Cz (`brain` in `data/night.json`), one value set per 30-second period:
+  - Spectrogram: Welch power with 4-second windows, averaged into half-hertz rows from 0.5 to 30 Hz, in decibels, scaled to 0 to 255 between the 2nd and 98th percentile of the night.
+  - Band strengths: share of the 0.5 to 30 Hz power in delta (0.5 to 4 Hz), theta (4 to 8), alpha (8 to 12), sigma (12 to 16) and beta (16 to 30), YASA's default band edges. Each value is the mean of the last 4 periods (2 minutes), so a headband could show it live. The page draws the bars on a square-root scale so the small fast bands still move, and prints the plain share as the number.
+  - Raw window: the middle 4 seconds of each period, filtered 0.3 to 30 Hz, int8 over plus and minus 100 microvolts.
+  - `make_night.py --brain-only` redoes only these, keeping the stages and cues already in the file.
 
 ## Results for this night
 
