@@ -6,8 +6,8 @@ import { localScene, localAnalysis, sentences, inline, anchorLine } from './loca
 import { PRESETS } from './presets.js';
 import { putClip, getClip } from './clips.js';
 import { startRecorder, canRecord, canDictate } from './recorder.js';
+import { KEY, openStore } from './store.js';
 
-const KEY = 'dream.v2';
 const DRAFT = 'dream.draft.v2';
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -29,18 +29,16 @@ const rowsFor = (text) => Math.min(12, Math.max(2, Math.ceil(String(text).length
 const autosize = (t) => { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; };
 
 // ---------- storage: everything lives on the phone ----------
-function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && s.v === 2) return s;
-  } catch { /* start fresh */ }
-  return { v: 2, settings: { theme: 'light', demo: false, delayMin: 15, pass: '' }, selected: null, scenes: [], nights: [] };
-}
-const store = load();
+// openStore keeps a copy of any saved text this version cannot read in full
+// before the first save, and moves the first version's store to this shape.
+const opened = openStore(localStorage);
+const store = opened.store;
 function save() {
+  if (!opened.canSave) return false; // the unread data has no copy yet, so it is not overwritten
   try { localStorage.setItem(KEY, JSON.stringify(store)); return true; }
   catch { alert('This phone is out of space, so the last change was not saved.'); return false; }
 }
+if (opened.from === 'v1') save();
 function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT)) || {}; } catch { return {}; } }
 function saveDraft() {
   try { localStorage.setItem(DRAFT, JSON.stringify({ anchor: ui.draft.anchor, detail: ui.draft.detail })); } catch { /* keep going */ }
@@ -989,11 +987,19 @@ function entryView(n) {
 // A night closed with the close button, or left for 20 hours, has no answer
 // yet. It stays in the list so the question can still be answered there.
 const inJournal = (n) => hasContent(n) || Boolean(n.sleptAt && n !== currentNight());
+// Shown only in the session that found saved data it could not read.
+function storeNote() {
+  if (!opened.backup) return '';
+  const text = opened.canSave
+    ? 'Some saved nights could not be read by this version. A copy of them is kept on this phone.'
+    : 'Some saved nights could not be read, and this phone has no space for a copy. New changes are not saved, so nothing is lost.';
+  return `<p class="store-note" id="store-note">${text}</p>`;
+}
 function renderJournal() {
   const el = $('#journal');
   const all = store.nights.filter(inJournal);
   if (!all.length) {
-    el.innerHTML = `<div class="stack journal-empty" id="journal-empty">
+    el.innerHTML = `${storeNote()}<div class="stack journal-empty" id="journal-empty">
       <p>Your nights show here after you answer the morning question.</p>
       <button class="btn second" data-act="to-tonight">${icon('moon', 'ic sm')} Pick tonight's scene</button>
     </div>`;
@@ -1005,7 +1011,7 @@ function renderJournal() {
   const stats = [];
   if (hitRate !== null) stats.push(`<div class="panel"><p class="label">Hit rate</p><div class="figure" id="hit-rate">${Math.round(hitRate * 100)}%</div><div class="figure-sub">${nights} ${nights === 1 ? 'night' : 'nights'}</div></div>`);
   if (recurring.length) stats.push(`<div class="panel"><p class="label">Recurring</p><ul class="recur" id="recurring">${recurring.map(([t, k]) => `<li><span>${esc(t)}</span><b>${k}</b></li>`).join('')}</ul></div>`);
-  el.innerHTML = `${stats.length ? `<div class="stats">${stats.join('')}</div>` : ''}
+  el.innerHTML = `${storeNote()}${stats.length ? `<div class="stats">${stats.join('')}</div>` : ''}
     ${kept.length ? `<ul class="list${stats.length ? ' gap-lg' : ''}" id="dream-list">${kept.map((n) => nightRow(n, true)).join('')}</ul>` : ''}
     ${blank.length ? `<details class="scene-fold gap-lg" id="no-recall"${blank.some((n) => n.id === ui.openId) ? ' open' : ''}><summary>${icon('chev', 'ic sm')} No dream remembered</summary>
       <ul class="list">${blank.map((n) => nightRow(n, true)).join('')}</ul></details>` : ''}`;

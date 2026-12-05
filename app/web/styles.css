@@ -129,6 +129,7 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 .label { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 8px; }
 .muted { color: var(--ink-2); font-size: 15px; }
 .note { color: var(--ink-3); font-size: 13px; }
+.store-note { margin: 0 0 20px; padding: 12px 14px; border-left: 2px solid var(--ink-2); color: var(--ink); font-size: 15px; line-height: 1.45; }
 
 /* Loading */
 .loading { padding: 28px 0 8px; }

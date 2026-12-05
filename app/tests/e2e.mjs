@@ -725,6 +725,34 @@ try {
   step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx3.close();
+
+  // ---------- Part 4: saved data this version cannot read (F3) ----------
+  const ctx4 = await browser.newContext({ viewport: { width: W, height: 844 } });
+  const BROKEN = '{"v":2,"nights":[{"id":"n1","kind":"night","sleptAt":1'; // cut short
+  await ctx4.addInitScript((raw) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('dream.v2', raw); sessionStorage.setItem('seeded', '1'); } }, BROKEN);
+  const p4 = await ctx4.newPage();
+  p4.on('pageerror', (e) => errors.push(e.message));
+  await p4.goto(B);
+  await p4.waitForLoadState('networkidle');
+  await p4.locator('.tab[data-tab="journal"]').click();
+  await until(() => p4.locator('#store-note').count(), 3000, 'the note about unread data');
+  const noteW = await p4.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+  widths.push(['Journal, unread data note', noteW]);
+  assert.ok(noteW <= W, 'the note fits at 390px');
+  // A change that saves: dark mode on.
+  await p4.locator('#open-settings').click();
+  await p4.locator('#dark').check({ force: true });
+  await p4.locator('[data-act="close-sheet"]').click();
+  const kept4 = await p4.evaluate(() => {
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith('dream.backup.'));
+    return { keys: keys.length, raw: keys.length ? localStorage.getItem(keys[0]) : '', now: JSON.parse(localStorage.getItem('dream.v2')) };
+  });
+  assert.equal(kept4.keys, 1, 'one backup copy');
+  assert.equal(kept4.raw, BROKEN, 'the backup holds the exact unread text');
+  assert.equal(kept4.now.settings.theme, 'dark', 'the app saves again after the copy is kept');
+  step('saved data the app cannot read is kept as a copy before the first save, and the Journal says so in one line (fits at 390px)');
+  assert.deepEqual(errors, [], 'no page errors');
+  await ctx4.close();
 } catch (err) {
   failed = err;
 } finally {
