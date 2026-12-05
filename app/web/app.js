@@ -284,7 +284,7 @@ function loadTrack(n) {
   const t = sleepTrack(n.seed, { demo: n.demo, delayMin: n.delayMin, word });
   playbackSession();
   sleepAudio.src = wavUrl(t);
-  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo: n.demo, done: false, paused: false, stopping: false };
+  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo: n.demo, done: false, paused: false, stopping: false, hold: null, tap: false };
   if ('mediaSession' in navigator && window.MediaMetadata) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: n.anchor, artist: 'Dream', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
   }
@@ -340,7 +340,36 @@ sleepAudio.addEventListener('ended', () => {
   tickNight();
 });
 sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); } });
-sleepAudio.addEventListener('play', () => { if (sleep && sleep.paused) { sleep.paused = false; tickNight(); } });
+sleepAudio.addEventListener('play', () => {
+  if (!sleep) return;
+  if (!ui.rec) { sleep.hold = null; sleep.tap = false; }
+  if (sleep.paused) sleep.paused = false;
+  tickNight();
+});
+
+// The app never pauses the track for a recording, but iOS may pause it when
+// the microphone opens. holdSleep() notes where the playing track was when a
+// recording starts. Every path that ends a recording (a tap, the 120 s limit,
+// a locked phone, a refused microphone) calls resumeSleep(), which moves the
+// track to where it would be now and plays it. With no tap behind the call iOS
+// can refuse the play; the screen then says "Tap to resume cues", and the next
+// tap on the sleep screen resumes. Nothing makes a sound to ask for that tap.
+function holdSleep() {
+  if (!sleep || sleep.done || sleep.hold || sleepAudio.paused) return;
+  sleep.hold = { pos: sleepAudio.currentTime || 0, at: Date.now() };
+}
+function resumeSleep() {
+  const s = sleep;
+  if (!s || !s.hold || s.done || s.stopping || ui.rec) return;
+  if (!sleepAudio.paused) { s.hold = null; return; } // it played on through the recording
+  const at = s.hold.pos + (Date.now() - s.hold.at) / 1000;
+  if (at >= s.duration) { s.hold = null; s.tap = false; s.done = true; tickNight(); return; }
+  try { sleepAudio.currentTime = at; } catch { /* it plays on from where it stopped */ }
+  sleepAudio.play().then(
+    () => { if (sleep === s) { s.hold = null; s.tap = false; tickNight(); } },
+    () => { if (sleep === s && !s.stopping && sleepAudio.paused) { s.tap = true; tickNight(); } },
+  );
+}
 
 // ---------- sleep screen: the same near black screen until one answer ----------
 function showNightView(id) {
@@ -382,19 +411,24 @@ function recButton(act, target, cls, id = '') {
 function trackState(n) {
   if (!sleep || sleep.nightId !== n.id) return 'off';
   if (sleep.done) return 'done';
+  if (sleep.tap) return 'tap';
   if (sleep.paused) return 'paused';
   return (sleepAudio.currentTime || 0) < sleep.starts[0] ? 'wait' : 'cues';
 }
 function stateText(st) {
   if (st === 'wait') return `Cues start at ${clock(Date.now() + (sleep.starts[0] - (sleepAudio.currentTime || 0)) * 1000)}`;
-  return { cues: 'Playing cues', done: 'Cues finished', paused: 'Paused', off: 'Sound stopped' }[st];
+  return { cues: 'Playing cues', done: 'Cues finished', paused: 'Paused', tap: 'Tap to resume cues', off: 'Sound stopped' }[st];
 }
 function trackView(n) {
   const st = trackState(n);
   const text = stateText(st);
   ui.nightState = `${st}|${text}`;
-  return `<p class="nv-state" id="nv-state" data-state="${st}">${st === 'paused' ? `<button class="nv-icon sm" data-act="sleep-resume" aria-label="Play">${icon('play', 'ic sm')}</button>` : ''}<span>${esc(text)}</span></p>
-    ${st === 'cues' ? '' : `<button class="nv-cue" data-act="cue-now">${icon('play', 'ic xs')}Play cue now</button>`}`;
+  // The whole line is the button, so a tap anywhere on it lands on a control.
+  const line = st === 'tap'
+    ? `<button class="nv-state" id="nv-state" data-state="tap" data-act="sleep-resume"><span class="nv-icon sm">${icon('play', 'ic sm')}</span><span>${esc(text)}</span></button>`
+    : `<p class="nv-state" id="nv-state" data-state="${st}">${st === 'paused' ? `<button class="nv-icon sm" data-act="sleep-resume" aria-label="Play">${icon('play', 'ic sm')}</button>` : ''}<span>${esc(text)}</span></p>`;
+  return `${line}
+    ${st === 'cues' ? '' :`<button class="nv-cue" data-act="cue-now">${icon('play', 'ic xs')}Play cue now</button>`}`;
 }
 function renderTrack() {
   const el = $('#nv-track');
@@ -431,6 +465,7 @@ async function startRec(target, nightId = null) {
   const rec = { target, nightId, max: MAX_CLIP, startedAt: Date.now(), handle: null, starting: true, base: target === 'detail' ? ui.draft.detail.trim() : '' };
   ui.rec = rec;
   ui.recNote = '';
+  holdSleep();
   paintAll();
   try {
     rec.handle = await startRecorder({
@@ -442,10 +477,11 @@ async function startRec(target, nightId = null) {
   } catch (err) {
     if (ui.rec === rec) ui.rec = null;
     ui.recNote = err?.name === 'NotAllowedError' ? 'The microphone is blocked. Allow it for this site, then try again.' : 'The microphone did not start.';
+    resumeSleep(); // the answer to the microphone prompt is not a tap, so this can ask for one
     paintAll();
     return;
   }
-  if (ui.rec !== rec) { rec.handle.stop(); return; }
+  if (ui.rec !== rec) { rec.handle.stop(); resumeSleep(); return; }
   rec.starting = false;
   rec.startedAt = rec.handle.startedAt;
   rec.timer = setInterval(updateRecUi, 200);
@@ -464,9 +500,13 @@ function stopRec() {
   clearInterval(rec.timer);
   const pending = rec.handle.stop(); // switches the audio session back to playback at once
   ui.rec = null;
-  if (sleep && !sleep.done && sleepAudio.paused) sleepAudio.play().catch(() => {}); // same tap, so iOS allows it
+  // In the same tap when there is one. The 120 s limit and a locked phone have
+  // no tap, so iOS may refuse and the screen asks for one.
+  resumeSleep();
   paintAll();
-  pending.then((out) => keepClip(rec, out)).catch(() => {});
+  // Once more after the microphone is fully released, in case iOS paused the
+  // track again while it closed. A no-op when the track is already playing.
+  pending.then((out) => { resumeSleep(); return keepClip(rec, out); }).catch(() => {});
 }
 async function keepClip(rec, out) {
   if (rec.target === 'detail') { keepDetail(out); return; }
@@ -912,6 +952,8 @@ document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (!b) {
     if (e.target.id === 'sheet') $('#sheet').hidden = true;
+    // "Tap to resume cues": any tap on the sleep screen that is not another control.
+    if (sleep?.tap && e.target.closest('#sleep-view')) resumeSleep();
     return;
   }
   if (b.disabled) return;
@@ -928,7 +970,7 @@ document.addEventListener('click', (e) => {
     case 'night-rec': if (ui.rec) stopRec(); else startRec('night', id); break;
     case 'night-close': closeNight(); break;
     case 'cue-now': playCueNow(); break;
-    case 'sleep-resume': sleepAudio.play().catch(() => {}); break;
+    case 'sleep-resume': if (sleep?.hold && !ui.rec) resumeSleep(); else sleepAudio.play().catch(() => {}); break;
     case 'answer': if (ui.rec && ui.nightView === id) stopRec(); setAnswer(id, b.dataset.v); break;
     case 'note-rec': if (ui.rec) stopRec(); else startRec('note', id || null); break;
     case 'm-save': saveTyped(id); break;
@@ -996,6 +1038,7 @@ document.addEventListener('visibilitychange', () => {
   }
   retryNow();
   route();
+  resumeSleep(); // no tap here either, so it may still wait for one
 });
 window.addEventListener('online', retryNow);
 
