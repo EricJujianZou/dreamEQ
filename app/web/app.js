@@ -1,5 +1,6 @@
-// Dream: pick a scene, sleep with one continuous audio track, answer one
-// question in the morning. Everything is stored on the phone.
+// Dream: pick a scene, then one near black sleep screen plays one continuous
+// audio track, records clips and asks one question that closes the night.
+// Everything is stored on the phone.
 import { hashString, renderCue, envelope, sleepTrack, rehearsalBed, previewTrack, parseWav, prepareWord } from './sound.js';
 import { localScene, localAnalysis, sentences, inline, anchorLine } from './local.js';
 import { PRESETS } from './presets.js';
@@ -10,7 +11,7 @@ const KEY = 'dream.v2';
 const DRAFT = 'dream.draft.v2';
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
-const TITLES = { tonight: 'Tonight', morning: 'Morning', journal: 'Journal' };
+const TITLES = { tonight: 'Tonight', journal: 'Journal' };
 const ANSWERS = [['yes', 'Yes'], ['partly', 'Partly'], ['no', 'No']];
 const NONE = 'none';
 const MAX_CLIP = 120;
@@ -42,7 +43,7 @@ function save() {
 }
 function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT)) || {}; } catch { return {}; } }
 function saveDraft() {
-  try { localStorage.setItem(DRAFT, JSON.stringify({ anchor: ui.draft.anchor, detail: ui.draft.detail, free: ui.freeText })); } catch { /* keep going */ }
+  try { localStorage.setItem(DRAFT, JSON.stringify({ anchor: ui.draft.anchor, detail: ui.draft.detail })); } catch { /* keep going */ }
 }
 
 const sceneById = (id) => PRESETS.find((p) => p.id === id) || store.scenes.find((s) => s.id === id) || null;
@@ -53,18 +54,9 @@ const when = (n) => n.sleptAt || n.createdAt;
 const nightText = (n) => [...(n.clips || []).map((c) => c.text), n.typed].map((s) => String(s || '').trim()).filter(Boolean).join('\n');
 const hasContent = (n) => Boolean(n.answer || nightText(n) || (n.clips || []).length);
 
-// A night stays open for capture until 6 am (or 5 hours after sleep, if
-// later). In demo speed it ends with the track.
-function nightEnd(sleptAt, demo, trackSec) {
-  if (demo) return sleptAt + Math.ceil(trackSec * 1000);
-  const six = new Date(sleptAt);
-  six.setHours(6, 0, 0, 0);
-  if (six.getTime() <= sleptAt) six.setDate(six.getDate() + 1);
-  const byClock = six.getTime() - sleptAt <= 10 * HOUR ? six.getTime() : 0;
-  return Math.max(sleptAt + 5 * HOUR, byClock);
-}
-function activeNight() { const n = lastNight(); return n && !n.answer && Date.now() < n.endsAt ? n : null; }
-function waitingNight() { const n = lastNight(); return n && !n.answer && Date.now() - n.sleptAt < 20 * HOUR ? n : null; }
+// A night stays open from Start sleep until one answer is tapped, whether that
+// is at 3 am or at 8 am. A night nobody answers closes by itself after 20 hours.
+function currentNight() { const n = lastNight(); return n && !n.answer && !n.closedAt && Date.now() - n.sleptAt < 20 * HOUR ? n : null; }
 function newFreeEntry() {
   const id = uid();
   const n = { id, kind: 'free', createdAt: Date.now(), sleptAt: null, sceneId: null, anchor: '', scene: '', seed: hashString(id), answer: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null };
@@ -75,8 +67,8 @@ function newFreeEntry() {
 const draft0 = loadDraft();
 const ui = {
   tab: 'tonight', building: false, writing: false,
-  draft: { anchor: draft0.anchor || '', detail: draft0.detail || '' }, freeText: draft0.free || '',
-  rehearsing: false, readingIdx: -1, nightView: null, morningId: null, openId: null,
+  draft: { anchor: draft0.anchor || '', detail: draft0.detail || '' },
+  rehearsing: false, readingIdx: -1, nightView: null, nightState: '', openId: null, dim: false,
   ai: false, aiKey: false, stt: false, sttKey: false, rec: null, recNote: '', detailBusy: false,
   analyzing: new Set(), uploading: new Set(), playing: null, deferred: false,
 };
@@ -283,36 +275,41 @@ function stopRehearsal() {
 // nothing depends on timers while the phone is locked.
 const sleepAudio = $('#sleep-audio');
 let sleep = null;
+// The track is rebuilt from the night's own seed and settings, so a reload or
+// "Play cue now" gets the same file with the same cue times.
+function loadTrack(n) {
+  stopSleep();
+  const sc = sceneById(n.sceneId);
+  const word = n.word && sc ? wordFor(sc) : null;
+  const t = sleepTrack(n.seed, { demo: n.demo, delayMin: n.delayMin, word });
+  playbackSession();
+  sleepAudio.src = wavUrl(t);
+  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo: n.demo, done: false, paused: false, stopping: false };
+  if ('mediaSession' in navigator && window.MediaMetadata) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: n.anchor, artist: 'Dream', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+  }
+}
 function startSleep() {
   const sc = selectedScene();
   if (!sc) return;
   if (ui.rec) stopRec();
   stopRehearsal();
   stopPreview();
-  const demo = Boolean(store.settings.demo);
-  const delayMin = store.settings.delayMin;
-  const word = wordFor(sc);
-  const t = sleepTrack(sc.seed, { demo, delayMin, word });
-  playbackSession();
-  sleepAudio.src = wavUrl(t);
-  const playing = sleepAudio.play();
   const now = Date.now();
   const n = {
-    id: uid(), kind: 'night', createdAt: now, sleptAt: now, endsAt: nightEnd(now, demo, t.durationSec), demo, delayMin,
-    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(word),
-    answer: null, answeredAt: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null,
+    id: uid(), kind: 'night', createdAt: now, sleptAt: now, demo: Boolean(store.settings.demo), delayMin: store.settings.delayMin,
+    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(wordFor(sc)),
+    answer: null, answeredAt: null, closedAt: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null,
   };
+  loadTrack(n);
+  const playing = sleepAudio.play();
   store.nights.unshift(n);
   const own = store.scenes.find((s) => s.id === sc.id);
   if (own) own.usedAt = now;
   save();
-  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo, done: false, paused: false, stopping: false };
-  if ('mediaSession' in navigator && window.MediaMetadata) {
-    navigator.mediaSession.metadata = new MediaMetadata({ title: sc.anchor, artist: 'Dream', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
-  }
   showNightView(n.id);
-  if (playing) playing.catch(() => { if (sleep) { sleep.paused = true; renderNight(); } });
-  track('sleep-start', { demo, delay: demo ? 0 : delayMin, word: Boolean(word), kind: sc.source === 'preset' ? 'preset' : 'own' });
+  if (playing) playing.catch(() => { if (sleep) { sleep.paused = true; tickNight(); } });
+  track('sleep-start', { demo: n.demo, delay: n.demo ? 0 : n.delayMin, word: n.word, kind: sc.source === 'preset' ? 'preset' : 'own' });
 }
 function stopSleep() {
   if (!sleep) return;
@@ -320,25 +317,32 @@ function stopSleep() {
   freeAudio(sleepAudio);
   sleep = null;
 }
+// Skips the wait: moves the same track to its first cue. No timers.
+function playCueNow() {
+  const n = currentNight();
+  if (!n || ui.nightView !== n.id) return;
+  if (!sleep || sleep.nightId !== n.id) loadTrack(n);
+  const at = Math.max(0, sleep.starts[0] - 0.2);
+  sleep.done = false;
+  sleep.paused = false;
+  const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
+  if (sleepAudio.readyState >= 1) seek();
+  else sleepAudio.addEventListener('loadedmetadata', seek, { once: true });
+  if (sleepAudio.paused) sleepAudio.play().catch(() => { if (sleep) { sleep.paused = true; tickNight(); } });
+  track('cue-now', { demo: n.demo });
+  renderTrack();
+}
 sleepAudio.addEventListener('timeupdate', () => tickNight());
 sleepAudio.addEventListener('ended', () => {
   if (!sleep) return;
-  const n = nightById(sleep.nightId);
   sleep.done = true;
   track('sleep-done', { demo: sleep.demo });
-  const u = sleepAudio.src;
-  sleepAudio.removeAttribute('src');
-  if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-  if (sleep.demo && n && !n.answer && !ui.rec) {
-    sleep = null;
-    closeNightView();
-    go('morning');
-  } else renderNight();
+  tickNight();
 });
-sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; renderNight(); } });
-sleepAudio.addEventListener('play', () => { if (sleep && sleep.paused) { sleep.paused = false; renderNight(); } });
+sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); } });
+sleepAudio.addEventListener('play', () => { if (sleep && sleep.paused) { sleep.paused = false; tickNight(); } });
 
-// ---------- night screen: one record button on near black ----------
+// ---------- sleep screen: the same near black screen until one answer ----------
 function showNightView(id) {
   ui.nightView = id;
   $('#sleep-view').hidden = false;
@@ -347,19 +351,22 @@ function showNightView(id) {
 }
 function closeNightView() {
   ui.nightView = null;
+  ui.nightState = '';
   const v = $('#sleep-view');
   v.hidden = true;
   v.innerHTML = '';
   applyTheme();
 }
 function closeNight() {
-  if (ui.rec) stopRec();
+  const recording = Boolean(ui.rec);
+  if (recording) stopRec();
   const n = nightById(ui.nightView);
   stopSleep();
   closeNightView();
-  // Closed within 3 minutes with nothing recorded: treat it as a mistap.
-  if (n && !n.answer && !n.clips.length && Date.now() - n.sleptAt < 3 * MIN) {
-    store.nights = store.nights.filter((x) => x !== n);
+  if (n && !n.answer) {
+    // Closed within 3 minutes with nothing recorded: a mistap, so it is not kept.
+    if (!recording && !n.clips.length && Date.now() - n.sleptAt < 3 * MIN) store.nights = store.nights.filter((x) => x !== n);
+    else n.closedAt = Date.now();
     save();
   }
   go('tonight');
@@ -371,36 +378,51 @@ function recButton(act, target, cls, id = '') {
     ${on ? `<svg class="ring" viewBox="0 0 166 166" aria-hidden="true"><circle class="ring-arc" cx="83" cy="83" r="80" stroke-dasharray="${RING}" stroke-dashoffset="${RING * (1 - left / MAX_CLIP)}"/></svg>` : ''}
     ${icon(on ? 'stop' : 'mic')}</button>`;
 }
+// The track runs on the clock from Start sleep. Nothing here measures sleep.
+function trackState(n) {
+  if (!sleep || sleep.nightId !== n.id) return 'off';
+  if (sleep.done) return 'done';
+  if (sleep.paused) return 'paused';
+  return (sleepAudio.currentTime || 0) < sleep.starts[0] ? 'wait' : 'cues';
+}
+function stateText(st) {
+  if (st === 'wait') return `Cues start at ${clock(Date.now() + (sleep.starts[0] - (sleepAudio.currentTime || 0)) * 1000)}`;
+  return { cues: 'Playing cues', done: 'Cues finished', paused: 'Paused', off: 'Sound stopped' }[st];
+}
+function trackView(n) {
+  const st = trackState(n);
+  const text = stateText(st);
+  ui.nightState = `${st}|${text}`;
+  return `<p class="nv-state" id="nv-state" data-state="${st}">${st === 'paused' ? `<button class="nv-icon sm" data-act="sleep-resume" aria-label="Play">${icon('play', 'ic sm')}</button>` : ''}<span>${esc(text)}</span></p>
+    ${st === 'cues' ? '' : `<button class="nv-cue" data-act="cue-now">${icon('play', 'ic xs')}Play cue now</button>`}`;
+}
+function renderTrack() {
+  const el = $('#nv-track');
+  const n = ui.nightView && nightById(ui.nightView);
+  if (el && n) el.innerHTML = trackView(n);
+}
 function renderNight() {
   const v = $('#sleep-view');
   const n = ui.nightView && nightById(ui.nightView);
   if (!n) return;
   const frags = n.clips.filter((c) => c.kind === 'night').length;
-  const mine = sleep && sleep.nightId === n.id;
   v.innerHTML = `<div class="nv-top">
       <button class="nv-icon" data-act="night-close" aria-label="Close">${icon('close')}</button>
-      ${mine && sleep.paused ? `<button class="nv-icon" data-act="sleep-resume" aria-label="Play">${icon('play')}</button>` : ''}
-      <button class="nv-icon" data-act="night-morning" aria-label="Morning">${icon('sun')}</button>
     </div>
     <div class="nv-mid">
+      <p class="nv-anchor">${esc(n.anchor)}</p>
+      <div class="nv-track" id="nv-track">${trackView(n)}</div>
       ${canRecord ? recButton('night-rec', 'night', 'nv-rec', n.id) : ''}
       <div class="nv-dots" aria-label="${frags} saved">${'<i></i>'.repeat(frags)}</div>
       ${ui.recNote && ui.rec === null ? `<p class="nv-note">${esc(ui.recNote)}</p>` : ''}
     </div>
-    <div class="nv-foot">${mine && !sleep.done ? `<div class="timeline"><div class="base"></div><div class="done" id="tl-done"></div>
-      ${sleep.starts.map((s, i) => `<i class="cue" data-i="${i}" style="left:${(s / sleep.duration) * 100}%"></i>`).join('')}
-      <div class="now" id="tl-now" style="left:0"></div></div>` : ''}</div>`;
-  tickNight();
+    <div class="nv-ask">${askView(n, false)}</div>`;
 }
 function tickNight() {
-  if (!sleep || sleep.done) return;
-  const done = $('#tl-done');
-  if (!done) return;
-  const t = sleepAudio.currentTime || 0;
-  const pct = `${Math.min(100, (t / sleep.duration) * 100)}%`;
-  done.style.width = pct;
-  $('#tl-now').style.left = pct;
-  document.querySelectorAll('.timeline .cue').forEach((c) => c.classList.toggle('past', sleep.starts[Number(c.dataset.i)] <= t));
+  const n = ui.nightView && nightById(ui.nightView);
+  if (!n) return;
+  const st = trackState(n);
+  if (`${st}|${stateText(st)}` !== ui.nightState) renderTrack();
 }
 
 // ---------- recording: the clip is saved on the phone first ----------
@@ -456,7 +478,7 @@ async function keepClip(rec, out) {
   }
   if (!audio && !out.text) { ui.recNote = 'This phone did not save the recording.'; paintAll(); return; }
   let n = rec.nightId && nightById(rec.nightId);
-  if (!n) { n = newFreeEntry(); ui.morningId = n.id; }
+  if (!n) n = newFreeEntry();
   n.clips.push({ id, kind: rec.target === 'night' ? 'night' : 'note', at, sec: out.sec, mime: out.mime, audio, text: out.text || '', by: out.text ? 'phone' : '', stt: audio ? 'queued' : 'done', tries: 0 });
   save();
   if (audio) clipUrls.set(id, URL.createObjectURL(out.blob));
@@ -678,7 +700,7 @@ function renderDock() {
     <button class="btn primary" data-act="start">${icon('moon', 'ic sm')} Start sleep</button>`;
 }
 
-// ---------- Morning: one tap first, everything else optional ----------
+// ---------- the answer: one tap closes the night and shows past nights ----------
 function setAnswer(id, v) {
   const n = nightById(id);
   if (!n) return;
@@ -686,39 +708,25 @@ function setAnswer(id, v) {
   n.answer = v;
   n.answeredAt = n.answeredAt || Date.now();
   if (!save()) return;
-  if (sleep && sleep.nightId === id) stopSleep();
-  if (ui.nightView === id) closeNightView();
-  if (ui.tab === 'morning') ui.morningId = id;
   track('morning-answer', { answer: v, changed: !first });
   if (v !== NONE) analyzeNight(id);
-  rerender(true);
+  if (ui.nightView === id) {
+    stopSleep();
+    closeNightView();
+    ui.dim = true; // still in bed: the list stays dark
+    ui.openId = null;
+    go('journal');
+  } else rerender(true);
 }
 function saveTyped(id) {
-  let n = id && nightById(id);
-  if (!n) {
-    const text = ui.freeText.trim();
-    if (!text) return;
-    n = newFreeEntry();
-    n.typed = text;
-    ui.freeText = '';
-    saveDraft();
-    ui.morningId = n.id;
-  }
-  if (!save()) return;
+  const n = nightById(id);
+  if (!n || !save()) return;
   document.activeElement?.blur?.();
   track('note-typed');
   analyzeNight(n.id);
   rerender(true);
 }
-function typedDirty(n) {
-  if (!n) return Boolean(ui.freeText.trim());
-  return Boolean(String(n.typed || '').trim()) && n.sig !== hashString(nightText(n));
-}
-function morningNight() {
-  const cur = ui.morningId && nightById(ui.morningId);
-  if (cur && Date.now() - (cur.answeredAt || cur.createdAt) < 12 * HOUR) return cur;
-  return waitingNight();
-}
+const typedDirty = (n) => Boolean(String(n.typed || '').trim()) && n.sig !== hashString(nightText(n));
 function mark(v) {
   if (!v || v === NONE) return '';
   const inner = v === 'yes' ? '<circle cx="9" cy="9" r="7" fill="currentColor"/>'
@@ -737,13 +745,12 @@ function askView(n, done) {
   </div>`;
 }
 function noteView(n) {
-  const value = n ? n.typed || '' : ui.freeText;
-  return `<div class="note-rec${n?.anchor ? ' gap-lg' : ''}">
-      ${canRecord ? recButton('note-rec', 'note', 'rec sm', n?.id || '') : ''}
-      <div class="field"><textarea id="m-text" data-id="${n?.id || ''}" rows="3" placeholder="${canRecord ? 'Or type it' : 'What did you dream?'}" aria-label="Your dream">${esc(value)}</textarea></div>
+  return `<div class="note-rec gap-lg">
+      ${canRecord ? recButton('note-rec', 'note', 'rec sm', n.id) : ''}
+      <div class="field"><textarea id="m-text" data-id="${n.id}" rows="3" placeholder="${canRecord ? 'Or type it' : 'What did you dream?'}" aria-label="Your dream">${esc(n.typed || '')}</textarea></div>
     </div>
     ${ui.recNote ? `<p class="muted">${esc(ui.recNote)}</p>` : ''}
-    <button class="btn second m-save" data-act="m-save" data-id="${n?.id || ''}" ${typedDirty(n) ? '' : 'hidden'}>Save</button>`;
+    <button class="btn second m-save" data-act="m-save" data-id="${n.id}" ${typedDirty(n) ? '' : 'hidden'}>Save</button>`;
 }
 function clipRow(n, c) {
   const busy = ui.uploading.has(c.id);
@@ -790,27 +797,6 @@ function nightRow(n, withEntry) {
     ${open ? entryView(n) : ''}
   </li>`;
 }
-function pastView(excludeId) {
-  const past = store.nights.filter((n) => n.id !== excludeId && hasContent(n)).slice(0, 7);
-  if (!past.length) return '';
-  return `<div class="gap-lg past"><p class="label">Past nights</p><ul class="list" id="past-nights">${past.map((n) => nightRow(n, false)).join('')}</ul></div>`;
-}
-function renderMorning() {
-  const el = $('#morning');
-  const n = morningNight();
-  warmClips(n);
-  if (n && n.anchor && !n.answer) {
-    el.innerHTML = `${askView(n, false)}${clipsView(n, 'night')}`;
-    return;
-  }
-  const parts = [];
-  if (n && n.anchor) parts.push(askView(n, true));
-  if (!n || n.answer !== NONE) parts.push(noteView(n));
-  if (n) parts.push(clipsView(n), analysisView(n));
-  parts.push(pastView(n?.id));
-  el.innerHTML = parts.join('');
-}
-
 // ---------- Journal ----------
 function journalStats(nights) {
   const judged = nights.filter((n) => n.anchor && ANSWERS.some(([v]) => v === n.answer));
@@ -828,7 +814,7 @@ function entryView(n) {
   return `<div class="entry">
     ${n.anchor ? askView(n, true) : ''}
     ${clipsView(n)}
-    ${n.typed ? `<p class="transcript">${esc(n.typed)}</p>` : ''}
+    ${noteView(n)}
     ${analysisView(n)}
     ${n.scene ? `<details class="scene-fold"><summary>${icon('chev', 'ic sm')} Scene</summary><p>${esc(n.scene)}</p></details>` : ''}
     ${n.answer !== NONE || n.scene ? `<button class="btn second" data-act="again" data-id="${n.id}" style="margin-top:16px">${icon('again', 'ic sm')} Dream this again</button>` : ''}
@@ -863,7 +849,7 @@ function openNight(id) {
 
 // ---------- settings ----------
 function applyTheme() {
-  const dark = store.settings.theme === 'dark' || ui.tab === 'morning';
+  const dark = store.settings.theme === 'dark' || ui.dim;
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   setThemeColor(ui.nightView ? '#050506' : dark ? '#0d0e10' : '#f6f6f4');
 }
@@ -896,6 +882,7 @@ function go(tab) {
   if (ui.rec && ui.rec.target !== 'night' && tab !== ui.tab) stopRec();
   if (tab !== 'tonight') stopRehearsal();
   if (tab !== ui.tab) stopPreview();
+  if (tab === 'tonight') ui.dim = false;
   ui.tab = tab;
   ui.recNote = '';
   document.querySelectorAll('.screen').forEach((s) => { s.hidden = s.dataset.screen !== tab; });
@@ -910,7 +897,6 @@ function rerender(force = false) {
   if (!force && typing()) { ui.deferred = true; return; }
   ui.deferred = false;
   if (ui.tab === 'tonight') renderTonight();
-  else if (ui.tab === 'morning') renderMorning();
   else renderJournal();
   renderDock();
 }
@@ -941,9 +927,9 @@ document.addEventListener('click', (e) => {
     case 'start': startSleep(); break;
     case 'night-rec': if (ui.rec) stopRec(); else startRec('night', id); break;
     case 'night-close': closeNight(); break;
-    case 'night-morning': if (ui.rec) stopRec(); stopSleep(); closeNightView(); go('morning'); break;
+    case 'cue-now': playCueNow(); break;
     case 'sleep-resume': sleepAudio.play().catch(() => {}); break;
-    case 'answer': setAnswer(id, b.dataset.v); break;
+    case 'answer': if (ui.rec && ui.nightView === id) stopRec(); setAnswer(id, b.dataset.v); break;
     case 'note-rec': if (ui.rec) stopRec(); else startRec('note', id || null); break;
     case 'm-save': saveTyped(id); break;
     case 'clip-play': playClip(id); break;
@@ -975,10 +961,13 @@ document.addEventListener('input', (e) => {
     const w = $('[data-act="write"]');
     if (w) w.disabled = !(ui.draft.anchor.trim() || ui.draft.detail.trim());
   } else if (t.id === 'm-text') {
-    const n = t.dataset.id && nightById(t.dataset.id);
-    if (n) { n.typed = t.value; save(); } else { ui.freeText = t.value; saveDraft(); }
-    const s = $('[data-act="m-save"]');
-    if (s) s.hidden = !typedDirty(n);
+    const n = nightById(t.dataset.id);
+    if (n) {
+      n.typed = t.value;
+      save();
+      const s = $('[data-act="m-save"]');
+      if (s) s.hidden = !typedDirty(n);
+    }
   } else if (t.classList.contains('clip-text')) {
     const c = nightById(t.dataset.night)?.clips.find((x) => x.id === t.dataset.id);
     if (c) { c.text = t.value; c.by = 'you'; save(); }
@@ -993,30 +982,20 @@ document.addEventListener('change', (e) => {
 });
 $('#open-settings').addEventListener('click', openSettings);
 
-// Coming back to the app: a recording in progress is saved, the night screen
-// gives way to the morning question once the night is over.
-let hiddenAt = 0;
+// Leaving the app saves a recording in progress. Coming back during an open
+// night always lands on the sleep screen.
+function route() {
+  const cur = currentNight();
+  if (cur && ui.nightView !== cur.id) showNightView(cur.id);
+  else if (!cur && ui.nightView) { stopSleep(); closeNightView(); go(ui.tab); }
+}
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
-    hiddenAt = Date.now();
     if (ui.rec && ui.rec.handle) stopRec();
     return;
   }
   retryNow();
-  if (ui.nightView) {
-    const n = nightById(ui.nightView);
-    if (!n || n.answer || Date.now() >= n.endsAt) {
-      stopSleep();
-      closeNightView();
-      go(n && !n.answer ? 'morning' : ui.tab);
-    }
-    return;
-  }
-  if (hiddenAt && Date.now() - hiddenAt > 20 * MIN) {
-    const a = activeNight();
-    if (a) showNightView(a.id);
-    else if (waitingNight()) go('morning');
-  }
+  route();
 });
 window.addEventListener('online', retryNow);
 
@@ -1029,9 +1008,8 @@ window.addEventListener('online', retryNow);
     history.replaceState(null, '', location.pathname + location.search);
   }
   navigator.storage?.persist?.().catch?.(() => {});
-  const a = activeNight();
-  go(!a && waitingNight() ? 'morning' : 'tonight');
-  if (a) showNightView(a.id);
+  go('tonight');
+  route();
   PRESETS.forEach(loadWord);
   store.scenes.forEach((s) => { if (s.word || s.id === store.selected) loadWord(s); });
   checkServer().then(() => {

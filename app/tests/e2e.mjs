@@ -175,14 +175,23 @@ try {
   assert.equal(found.length, times.length, `cue count ${found.length} vs ${times.length}`);
   found.forEach((t, i) => assert.ok(Math.abs(t - times[i]) < 0.05, `cue ${i} at ${t.toFixed(3)} s, planned ${times[i]} s`));
   assert.ok(Math.abs(times[0] - 10) < 1e-9 && duration < 60, `demo delay 10 s and total ${duration.toFixed(1)} s`);
-  assert.equal(await page.locator('.timeline .cue').count(), times.length);
   step(`Start sleep plays one blob WAV; decoded cue onsets ${found.map((t) => t.toFixed(2)).join(', ')} s match the plan within 50 ms; track ${duration.toFixed(1)} s`);
 
-  // The night screen: one record button, nothing to read.
-  assert.ok(await page.locator('#sleep-view').isVisible());
-  assert.equal((await page.locator('#sleep-view').innerText()).trim(), '', 'no text on the night screen');
-  assert.equal(await page.locator('#sleep-view .nv-rec').count(), 1);
-  await measure('Night screen');
+  // One sleep screen: anchor, track line, record, the question.
+  const sv = page.locator('#sleep-view');
+  const state = () => page.locator('#nv-state').getAttribute('data-state');
+  assert.ok(await sv.isVisible());
+  assert.equal(await page.locator('.nv-anchor').textContent(), PRESETS[0].anchor);
+  assert.equal(await state(), 'wait');
+  assert.match(await page.locator('#nv-state').innerText(), /^Cues start at \d{1,2}:\d\d [AP]M$/);
+  assert.equal(await sv.locator('.ask-q').textContent(), 'Did the sea show up?');
+  assert.equal(await sv.locator('.ans').count(), 4);
+  assert.equal(await sv.locator('.nv-rec').count(), 1);
+  assert.doesNotMatch(await sv.innerText(), /asleep|\bREM\b|stage|detect|alarm/, 'no claim of sleep detection');
+  await measure('Sleep screen');
+  const fit = await sv.evaluate((el) => [el.scrollHeight, el.clientHeight]);
+  console.log(`sleep screen content ${fit[0]} px in a ${fit[1]} px tall viewport`);
+  assert.ok(fit[0] <= fit[1], 'the sleep screen fits without scrolling at 390 by 844');
   await record('#sleep-view .nv-rec');
   await until(async () => (await page.locator('.nv-dots i').count()) === 1, 8000, 'the fragment dot');
   assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'the sleep track keeps playing after a recording');
@@ -193,55 +202,65 @@ try {
   assert.deepEqual([c1.kind, c1.text, c1.by, c1.audio], ['night', 'I was walking by the sea', 'phone', true]);
   step(`night capture saves the clip on the device (${clips1[0].size} bytes, ${clips1[0].mime}) and the track keeps playing`);
 
-  // The demo track ends by itself and the app moves to the morning question.
+  // Play cue now moves the same track to its first cue.
+  const audioAt = () => page.evaluate(() => document.querySelector('#sleep-audio').currentTime);
+  await page.locator('[data-act="cue-now"]').click();
+  await until(async () => (await state()) === 'cues', 5000, 'cues after Play cue now');
+  const jumped = await audioAt();
+  assert.ok(jumped >= times[0] - 0.3 && jumped < times[0] + 3, `jumped to ${jumped.toFixed(2)} s, first cue at ${times[0]} s`);
+  assert.equal(await page.locator('[data-act="cue-now"]').count(), 0);
+  assert.deepEqual(await playing(), ['sleep-audio:blob:']);
+  // The track ends and the screen stays until an answer.
   await page.evaluate(() => { const a = document.querySelector('#sleep-audio'); a.currentTime = Math.max(0, a.duration - 0.4); });
-  await until(async () => (await page.locator('#morning').isVisible()) && !(await page.locator('#sleep-view').isVisible()), 8000, 'morning after the track ends');
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
-  assert.equal(await page.locator('.ask-q').textContent(), 'Did the sea show up?');
-  assert.equal(await page.locator('.ans').count(), 4);
-  assert.equal(await page.locator('.note-rec').count(), 0, 'nothing else is asked before the tap');
-  assert.equal(await page.locator('#morning .clip').count(), 1, 'the night fragment shows under the question');
-  assert.equal(await page.locator('#morning .clip .source').textContent(), 'Phone transcription');
-  await measure('Morning question');
-  await page.locator('[data-act="answer"][data-v="none"]').click();
-  assert.equal(await page.locator('.note-rec').count(), 0, 'no voice note after "I don\'t remember any dream"');
-  assert.equal((await store()).nights[0].answer, 'none');
-  step('the demo track ends on the dark Morning screen with "Did the sea show up?", four answers and the fragment; one tap saves the night');
+  await until(async () => (await state()) === 'done', 8000, 'the track to finish');
+  assert.equal(await page.locator('#nv-state').innerText(), 'Cues finished');
+  assert.ok(await sv.isVisible(), 'the sleep screen stays after the track ends');
+  assert.equal(await page.locator('[data-act="cue-now"]').count(), 1);
+  step(`the sleep screen shows the anchor, "Cues start at" a clock time, Record and four answers; Play cue now jumps to ${jumped.toFixed(2)} s; the screen stays after the track ends`);
 
-  // Night 2: opening the app during a night shows the record screen.
+  await page.locator('[data-act="answer"][data-v="none"]').click();
+  assert.ok(!(await sv.isVisible()) && (await page.locator('#journal').isVisible()), 'the answer closes the night and shows the journal');
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+  assert.equal((await store()).nights[0].answer, 'none');
+  assert.equal(await page.locator('#no-recall li').count(), 1);
+  step('one tap on "I don\'t remember any dream" closes the night and shows past nights on a dark surface');
+
+  // Night 2: a reload during the night returns to the same screen.
   await page.locator('.tab[data-tab="tonight"]').click();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   await page.locator('[data-act="pick"][data-id="preset:mountain"]').click();
   await page.locator('[data-act="start"]').click();
   await page.reload();
   await page.waitForLoadState('networkidle');
-  assert.ok(await page.locator('#sleep-view .nv-rec').isVisible(), 'reopening during a night shows the record button');
+  assert.ok(await sv.isVisible(), 'reopening during a night shows the sleep screen');
+  assert.equal(await state(), 'off');
+  assert.equal(await sv.locator('.ask-q').textContent(), 'Did the mountain show up?');
+  await page.locator('[data-act="cue-now"]').click();
+  await until(async () => (await state()) === 'cues', 5000, 'cues after a reload');
+  assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'Play cue now rebuilds the track after a reload');
   await record('#sleep-view .nv-rec');
   await until(async () => (await page.locator('.nv-dots i').count()) === 1, 8000, 'the second fragment');
-  await page.locator('[data-act="night-morning"]').click();
-  assert.equal(await page.locator('.ask-q').textContent(), 'Did the mountain show up?');
   await page.locator('[data-act="answer"][data-v="partly"]').click();
-  assert.ok(await page.locator('.note-rec').isVisible(), 'the voice note is offered after the tap');
-  assert.equal(await page.locator('#past-nights li').count(), 1, 'past nights show right after the tap');
-  assert.equal(await page.locator('#past-nights .row-sub').first().textContent(), 'No dream remembered');
-  await page.locator('#m-text').fill('I climbed a mountain with my brother and felt calm');
-  await page.locator('[data-act="m-save"]').click();
-  await until(() => page.locator('#morning .tags').count(), 5000, 'tags');
-  assert.ok((await page.locator('#morning').innerText()).includes('Keyword tags found on this phone, no AI'));
-  await record('#morning .rec.sm');
-  await until(async () => (await page.locator('#morning .clip').count()) === 2, 8000, 'the voice note clip');
-  await measure('Morning after the tap');
-  step('reopening during a night shows only the record button; after "Partly" the voice note, typing and past nights show; local tags are labelled');
-
-  // Journal: "don't remember" stays out of the hit rate.
-  await page.locator('.tab[data-tab="journal"]').click();
   assert.equal(await page.locator('#hit-rate').textContent(), '50%');
   assert.equal(await page.locator('#dream-list > li').count(), 1);
   assert.equal(await page.locator('#no-recall li').count(), 1);
+  assert.deepEqual(await playing(), [], 'the answer stops the track');
+  await measure('Journal after the answer');
+  step('after a reload the sleep screen returns and Play cue now rebuilds the track; "Partly" gives a 50% hit rate and "don\'t remember" is listed apart');
+
+  // The entry: fragment, optional typing and voice note, labelled local tags.
   await page.locator('#dream-list [data-act="open"]').first().click();
+  assert.equal(await page.locator('.entry .clip').count(), 1);
+  assert.equal(await page.locator('.entry .clip .source').textContent(), 'Phone transcription');
+  await page.locator('#m-text').fill('I climbed a mountain with my brother and felt calm');
+  await page.locator('[data-act="m-save"]').click();
+  await until(() => page.locator('.entry .tags').count(), 5000, 'tags');
+  assert.ok((await page.locator('.entry').innerText()).includes('Keyword tags found on this phone, no AI'));
+  await record('.entry .rec.sm');
+  await until(async () => (await page.locator('.entry .clip').count()) === 2, 8000, 'the voice note clip');
   assert.ok(await page.locator('.entry [data-act="again"]').isVisible());
-  assert.equal(await page.locator('.entry .clip').count(), 2);
   await measure('Journal with an entry open');
-  step('Journal hit rate is 50% from one "partly" night; the "don\'t remember" night is listed apart and left out');
+  step('the journal entry shows the fragment, takes typing and a voice note, and labels the local tags');
 
   // A reload keeps every entry and every clip.
   await page.reload();
@@ -318,9 +337,10 @@ try {
     assert.match(call.file, /^clip\.(webm|m4a|ogg)$/);
     assert.ok(call.bytes > 800);
   }
-  await p2.locator('[data-act="night-morning"]').click();
-  assert.equal(await p2.locator('#morning .clip-text').inputValue(), MOCK_TEXT);
-  assert.equal(await p2.locator('#morning .clip .source').count(), 0, 'no fallback label on ElevenLabs text');
+  await p2.locator('[data-act="answer"][data-v="yes"]').click();
+  await p2.locator('#dream-list [data-act="open"]').first().click();
+  assert.equal(await p2.locator('.entry .clip-text').inputValue(), MOCK_TEXT);
+  assert.equal(await p2.locator('.entry .clip .source').count(), 0, 'no fallback label on ElevenLabs text');
   step(`a failed upload keeps the clip; after a reload it retries and ElevenLabs text arrives (mock saw model_id scribe_v3, file ${mockCalls[1].file}, xi-api-key)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx2.close();

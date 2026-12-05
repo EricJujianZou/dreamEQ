@@ -233,7 +233,7 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 
 .panel { background: var(--panel); border-radius: 14px; padding: 18px; }
 
-/* Morning question: four large targets, dark surface */
+/* The question: four large targets */
 .ask { padding-top: 8px; }
 .ask-q { margin: 0 0 18px; font: 500 30px/1.1 var(--serif); letter-spacing: -0.02em; text-wrap: balance; }
 .ask.done .ask-q { font-size: 22px; margin-bottom: 12px; color: var(--ink-2); }
@@ -327,30 +327,31 @@ details.scene-fold p { margin: 0; font: 400 16px/1.55 var(--serif); color: var(-
 .sleep {
   position: fixed; inset: 0; z-index: 20;
   background: #050506; color: #8d8f94;
-  display: flex; flex-direction: column;
+  display: flex; flex-direction: column; overflow-y: auto;
   padding: calc(env(safe-area-inset-top) + 28px) calc(var(--gut) + env(safe-area-inset-right)) calc(env(safe-area-inset-bottom) + 24px) calc(var(--gut) + env(safe-area-inset-left));
 }
-.sleep .s-title { font: 400 22px/1.25 var(--serif); color: #b9bbc0; margin: 0; text-wrap: balance; }
-.sleep .s-mid { flex: 1; display: flex; flex-direction: column; justify-content: center; gap: 22px; }
-.sleep .s-label { font-size: 14px; color: #6d6f74; margin: 0; }
-.sleep .s-clock { font: 400 56px/1 var(--mono); color: #c9cbd0; letter-spacing: -0.02em; margin: 6px 0 0; }
-.timeline { position: relative; height: 28px; }
-.timeline .base { position: absolute; left: 0; right: 0; top: 13px; height: 2px; background: #1e2024; border-radius: 2px; }
-.timeline .done { position: absolute; left: 0; top: 13px; height: 2px; background: #3a3d44; border-radius: 2px; }
-.timeline .cue { position: absolute; top: 9px; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; background: #2f4a73; }
-.timeline .cue.past { background: #6f95d8; }
-.timeline .now { position: absolute; top: 4px; width: 2px; height: 20px; margin-left: -1px; background: #c9cbd0; border-radius: 1px; }
-.sleep .btn.second { background: #17181b; color: #c9cbd0; }
-.sleep .btn.primary { background: #c9cbd0; color: #050506; }
 
-/* Night capture: one dim record button, nothing to read */
+/* Sleep screen: anchor, track line, one dim record button, the answers */
 .nv-top { display: flex; justify-content: space-between; margin: -16px -10px 0; }
 .nv-icon {
   width: 48px; height: 48px; display: grid; place-items: center;
   border: 0; background: none; border-radius: 50%; color: #4a4c52;
 }
 .nv-icon:active { background: #111215; }
-.nv-mid { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; }
+.nv-icon.sm { width: 44px; height: 44px; color: #6d6f74; }
+.nv-mid { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; padding: 8px 0 24px; }
+.nv-anchor { margin: 0; max-width: 100%; font: 400 34px/1.1 var(--serif); letter-spacing: -0.02em; color: #9a9da3; text-align: center; text-wrap: balance; overflow-wrap: anywhere; }
+.nv-track { display: flex; flex-direction: column; align-items: center; gap: 2px; min-height: 70px; }
+.nv-state { display: flex; align-items: center; gap: 2px; min-height: 26px; margin: 0; font: 500 13px var(--mono); color: #6d6f74; }
+.nv-cue {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px;
+  border: 1px solid #1c1e22; border-radius: 22px; background: none; color: #8d8f94; font-size: 15px;
+}
+.nv-cue:active { background: #111215; }
+.nv-ask .ask-q { font-size: 22px; margin-bottom: 12px; color: #9a9da3; text-align: center; }
+.nv-ask .ans { background: #0e0f12; border-color: #1c1e22; color: #9a9da3; min-height: 58px; }
+.nv-ask .ans.wide { min-height: 50px; color: #7a7d83; }
+.nv-ask .mark { color: #5a7bb5; }
 .nv-rec {
   position: relative; width: 176px; height: 176px; border-radius: 50%;
   border: 1px solid #1c1e22; background: #0e0f12; color: #6d6f74;
@@ -365,7 +366,11 @@ details.scene-fold p { margin: 0; font: 400 16px/1.55 var(--serif); color: var(-
 .nv-dots { display: flex; gap: 10px; min-height: 8px; }
 .nv-dots i { width: 8px; height: 8px; border-radius: 50%; background: #3a4a66; }
 .nv-note { margin: 0; max-width: 28ch; text-align: center; font-size: 15px; color: #8d8f94; }
-.nv-foot { min-height: 28px; opacity: 0.6; }
+@media (max-height: 720px) {
+  .nv-rec { width: 140px; height: 140px; }
+  .nv-mid { gap: 14px; }
+  .nv-anchor { font-size: 28px; }
+}
 
 /* Sheet */
 .sheet {
