@@ -76,7 +76,7 @@ const ui = {
 // ---------- server: AI and speech to text, each with a fallback on the phone ----------
 async function checkServer() {
   try {
-    const r = await fetch('api/health', { headers: { 'x-dream-pass': store.settings.pass || '' }, cache: 'no-store' });
+    const r = await fetch('api/health', { headers: passHeader(), cache: 'no-store' });
     const j = await r.json();
     ui.aiKey = Boolean(j.ai);
     ui.sttKey = Boolean(j.stt);
@@ -84,7 +84,15 @@ async function checkServer() {
     ui.ai = Boolean(j.ai && j.pass);
     ui.stt = Boolean(j.stt && j.pass);
     ui.pic = Boolean(j.pic && j.pass);
-  } catch { ui.ai = ui.aiKey = ui.stt = ui.sttKey = ui.pic = ui.picKey = false; }
+    ui.capped = Boolean(j.capped);
+  } catch { ui.ai = ui.aiKey = ui.stt = ui.sttKey = ui.pic = ui.picKey = ui.capped = false; }
+}
+// The server asks for a passcode only when DREAM_REQUIRE_PASS is on. A saved
+// passcode goes only as a header, and only when it is plain ASCII, so an old or
+// odd one cannot make fetch throw.
+function passHeader() {
+  const p = String(store.settings.pass || '');
+  return /^[\x21-\x7e]{1,200}$/.test(p) ? { 'x-dream-pass': p } : {};
 }
 async function api(route, body) {
   if (!ui.ai) throw new Error('ai off');
@@ -93,7 +101,7 @@ async function api(route, body) {
   try {
     const r = await fetch(`api/${route}`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-dream-pass': store.settings.pass || '' },
+      headers: { 'content-type': 'application/json', ...passHeader() },
       body: JSON.stringify(body),
       signal: ctrl.signal,
     });
@@ -107,7 +115,7 @@ async function transcribeBlob(blob, mime) {
   try {
     const r = await fetch('api/transcribe', {
       method: 'POST',
-      headers: { 'content-type': String(mime || blob.type || 'audio/mp4').split(';')[0], 'x-dream-pass': store.settings.pass || '' },
+      headers: { 'content-type': String(mime || blob.type || 'audio/mp4').split(';')[0], ...passHeader() },
       body: blob,
       signal: ctrl.signal,
     });
@@ -222,10 +230,11 @@ function picSrc(n) {
   }
   return picUrls.get(id) || '';
 }
-function picError(status) {
+function picError(status, code) {
+  if (code === 'daily_cap') return 'Limit reached today. Try again tomorrow.';
   if (status === 401) return 'The passcode did not work. Check it in Settings.';
   if (status === 503) return 'Pictures are off right now.';
-  if (status === 429) return 'Too many tries. Wait a minute, then try again.';
+  if (status === 429) return 'Too many pictures for now. Try again later.';
   if (status === 422) return 'OpenAI would not draw this one. Your words are still here.';
   return 'The picture did not come through. Try again.';
 }
@@ -242,11 +251,14 @@ async function makePicture(id) {
   try {
     const r = await fetch('api/picture', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-dream-pass': store.settings.pass || '' },
+      headers: { 'content-type': 'application/json', ...passHeader() },
       body: JSON.stringify({ text }),
       signal: ctrl.signal,
     });
-    if (!r.ok) throw Object.assign(new Error(`http ${r.status}`), { status: r.status });
+    if (!r.ok) {
+      const code = (await r.json().catch(() => ({}))).error;
+      throw Object.assign(new Error(`http ${r.status}`), { status: r.status, code });
+    }
     const blob = await r.blob();
     if (blob.size < 500) throw new Error('empty picture');
     const picId = `pic-${n.id}`;
@@ -259,9 +271,10 @@ async function makePicture(id) {
     save();
     track('picture-made');
   } catch (err) {
-    ui.picNote.set(id, picError(err.status));
+    // At the daily cap the button itself says so; the other errors get a note.
+    if (err.code === 'daily_cap') { ui.pic = false; ui.capped = true; } else ui.picNote.set(id, picError(err.status, err.code));
     track('picture-failed', { status: err.status || 0 });
-    if (err.status === 401 || err.status === 503) checkServer();
+    if (err.status === 401 || err.status === 503) checkServer().then(rerender);
   } finally {
     clearTimeout(timer);
     ui.picturing.delete(id);
@@ -283,7 +296,8 @@ function cardView(n) {
   const note = ui.picNote.get(n.id);
   const noteLine = note ? `<p class="muted card-note">${esc(note)}</p>` : '';
   if (ui.picturing.has(n.id)) return '<div class="loading dream-card"><div class="track-bar"></div><p>Making the picture</p></div>';
-  const makeLink = ui.pic ? `<button class="link" data-act="pic-make" data-id="${n.id}">Make a picture</button>` : '';
+  const limitHit = !ui.pic && ui.capped;
+  const makeLink = ui.pic ? `<button class="link" data-act="pic-make" data-id="${n.id}">Make a picture</button>` : limitHit ? '<span class="muted pic-limit">Limit reached today</span>' : '';
   if (n.card === 'picture' && n.pic) {
     const src = picSrc(n);
     return `<div class="dream-card">
@@ -298,8 +312,8 @@ function cardView(n) {
     </div>${noteLine}`;
   }
   return `<div class="row-actions dream-card">
-      ${ui.pic ? `<button class="btn second half" data-act="pic-make" data-id="${n.id}">${icon('image', 'ic sm')} Make a picture</button>` : ''}
-      <button class="btn second${ui.pic ? ' half' : ''}" data-act="card" data-v="words" data-id="${n.id}">${icon('quote', 'ic sm')} Show my words</button>
+      ${ui.pic ? `<button class="btn second half" data-act="pic-make" data-id="${n.id}">${icon('image', 'ic sm')} Make a picture</button>` : limitHit ? `<button class="btn second half pic-limit" disabled>${icon('image', 'ic sm')} Limit reached today</button>` : ''}
+      <button class="btn second${ui.pic || limitHit ? ' half' : ''}" data-act="card" data-v="words" data-id="${n.id}">${icon('quote', 'ic sm')} Show my words</button>
     </div>${noteLine}`;
 }
 function playClip(id) {
@@ -959,7 +973,7 @@ function openSettings() {
   const s = store.settings;
   const writing = ui.ai ? 'Claude' : ui.aiKey ? 'Needs passcode' : 'Templates on this phone';
   const stt = ui.stt ? 'ElevenLabs' : ui.sttKey ? 'Needs passcode' : canDictate ? 'Phone speech recognition' : 'Off';
-  const pics = ui.pic ? 'OpenAI' : ui.picKey ? 'Needs passcode' : 'Off';
+  const pics = ui.pic ? 'OpenAI' : ui.picKey ? 'Needs passcode' : ui.capped ? 'Limit reached today' : 'Off';
   const needPass = (ui.aiKey && !ui.ai) || (ui.sttKey && !ui.stt) || (ui.picKey && !ui.pic);
   const sheet = $('#sheet');
   sheet.innerHTML = `<div class="sheet-card" role="dialog" aria-modal="true" aria-label="Settings">
