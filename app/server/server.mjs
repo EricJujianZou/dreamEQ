@@ -32,12 +32,13 @@ const STT_MODEL = process.env.DREAM_STT_MODEL || 'scribe_v3';
 const STT_URL = process.env.DREAM_STT_URL || 'https://api.elevenlabs.io/v1/speech-to-text';
 const CLIP_LIMIT = 16_000_000; // 2 minutes of phone audio is about 1 to 2 MB
 
-const SCENE_SYSTEM = `You write a scene that one person will picture tonight as they fall asleep, so that it may come back in a dream.
+const SCENE_SYSTEM = `You write a scene that one person will hear tonight as they fall asleep, so that it may come back in a dream.
 The scene is built around ONE anchor: a single place, thing or person, such as a mountain, the sea, a house or a named person.
-If they give an anchor, keep it exactly as written. If they give only a description or a past dream, choose the one anchor from it that is easiest to picture, as a short word or name of one to three words ("The lake", "Grandma", "The red car").
+If they give an anchor, keep it exactly as written. If they give only a description or a past dream, choose the one anchor from it that is easiest to name, as a short word or name of one to three words ("The lake", "Grandma", "The red car").
 Write about 150 words, in the second person and the present tense ("You are standing...").
 Make it sensory and calm: what they see, hear, feel on their skin and smell, in slow, plain sentences. The anchor is at the center of every sentence.
-It is a scene to picture, not a task list: no steps, no instructions, no advice.
+It is a scene, not a task list: no steps, no instructions, no advice.
+Never tell them to picture, imagine, visualize or see anything. Many people have no pictures in their mind. If one line speaks to them about the anchor, it says to think of the word.
 Use the details they give you and keep them exact.
 Near the end, a soft sound rings once somewhere in the scene and the person notices it belongs to the anchor.
 Never mention health, therapy, treatment or medical words. Never mention sleep or bedtime.`;

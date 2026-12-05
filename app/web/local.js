@@ -57,13 +57,13 @@ export function localScene({ anchor = '', detail = '' } = {}) {
   const scene = [
     `Let the room go quiet. ${cap(it)} is right here, close enough to touch.`,
     core ? `${core}.` : '',
-    'Take your time and look closely at the colors and the way the light falls.',
+    `Think of the word, ${it}, or its sound, or how it feels.`,
     'Feel the ground under your feet and the temperature of the air on your skin.',
     'Breathe in slowly and notice what the air smells like here.',
     'Everything is calm, and nothing needs to happen yet.',
     `You move a little closer to ${it}, and every detail grows sharper.`,
     `Somewhere near you, a soft sound rings once. It belongs to ${it}.`,
-    `Each time you hear it, ${it} comes back a little brighter, and you remember where you are.`,
+    `Each time you hear it, think of the word again, and you remember where you are.`,
   ].filter(Boolean).join(' ');
   return { anchor: a, scene, source: 'local' };
 }

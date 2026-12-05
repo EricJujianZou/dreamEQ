@@ -237,6 +237,8 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 .ask { padding-top: 8px; }
 .ask-q { margin: 0 0 18px; font: 500 30px/1.1 var(--serif); letter-spacing: -0.02em; text-wrap: balance; }
 .ask.done .ask-q { font-size: 22px; margin-bottom: 12px; color: var(--ink-2); }
+.ask-sub { margin: -10px 0 16px; font-size: 15px; color: var(--ink-2); text-wrap: balance; }
+.ask.done .ask-sub { margin: -6px 0 12px; font-size: 14px; color: var(--ink-3); }
 .answers { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .ans {
   min-height: 64px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel);
@@ -349,6 +351,7 @@ details.scene-fold p { margin: 0; font: 400 16px/1.55 var(--serif); color: var(-
 }
 .nv-cue:active { background: #111215; }
 .nv-ask .ask-q { font-size: 22px; margin-bottom: 12px; color: #9a9da3; text-align: center; }
+.nv-ask .ask-sub { margin: -6px 0 14px; font-size: 14px; color: #6d6f74; text-align: center; }
 .nv-ask .ans { background: #0e0f12; border-color: #1c1e22; color: #9a9da3; min-height: 58px; }
 .nv-ask .ans.wide { min-height: 50px; color: #7a7d83; }
 .nv-ask .mark { color: #5a7bb5; }

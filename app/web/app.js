@@ -738,6 +738,7 @@ function askView(n, done) {
   const q = `Did ${esc(inline(n.anchor))} show up?`;
   return `<div class="ask${done ? ' done' : ''}">
     <h2 class="ask-q">${q}</h2>
+    <p class="ask-sub">Any form counts: a picture, a sound, a feeling, or you just knew.</p>
     <div class="answers" role="group" aria-label="${q}">
       ${ANSWERS.map(([v, label]) => `<button class="ans" data-act="answer" data-id="${n.id}" data-v="${v}" aria-pressed="${n.answer === v}">${mark(v)}<span>${label}</span></button>`).join('')}
       <button class="ans wide" data-act="answer" data-id="${n.id}" data-v="${NONE}" aria-pressed="${n.answer === NONE}">I don't remember any dream</button>

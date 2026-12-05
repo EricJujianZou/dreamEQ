@@ -23,6 +23,7 @@ const PORT_B = 8828; // no keys
 const PORT_MOCK = 8829;
 const PASS = 'testpass';
 const MOCK_TEXT = 'I was on the beach and my sister was there';
+const ANY_FORM = 'Any form counts: a picture, a sound, a feeling, or you just knew.';
 const W = 390;
 
 const results = [];
@@ -185,13 +186,21 @@ try {
   assert.equal(await state(), 'wait');
   assert.match(await page.locator('#nv-state').innerText(), /^Cues start at \d{1,2}:\d\d [AP]M$/);
   assert.equal(await sv.locator('.ask-q').textContent(), 'Did the sea show up?');
+  assert.equal(await sv.locator('.ask-sub').textContent(), ANY_FORM, 'the line under the question says any form counts');
   assert.equal(await sv.locator('.ans').count(), 4);
   assert.equal(await sv.locator('.nv-rec').count(), 1);
   assert.doesNotMatch(await sv.innerText(), /asleep|\bREM\b|stage|detect|alarm/, 'no claim of sleep detection');
   await measure('Sleep screen');
-  const fit = await sv.evaluate((el) => [el.scrollHeight, el.clientHeight]);
-  console.log(`sleep screen content ${fit[0]} px in a ${fit[1]} px tall viewport`);
-  assert.ok(fit[0] <= fit[1], 'the sleep screen fits without scrolling at 390 by 844');
+  // The middle block stretches to fill the screen, so measure it at its own height.
+  const fit = await sv.evaluate((el) => {
+    const mid = el.querySelector('.nv-mid');
+    mid.style.flex = 'none';
+    const natural = el.lastElementChild.getBoundingClientRect().bottom + parseFloat(getComputedStyle(el).paddingBottom) - el.getBoundingClientRect().top;
+    mid.style.flex = '';
+    return [Math.round(natural), el.scrollHeight, el.clientHeight];
+  });
+  console.log(`sleep screen content ${fit[0]} px (scroll ${fit[1]} px) in a ${fit[2]} px tall viewport`);
+  assert.ok(fit[0] <= fit[2] && fit[1] <= fit[2], 'the sleep screen fits without scrolling at 390 by 844');
   await record('#sleep-view .nv-rec');
   await until(async () => (await page.locator('.nv-dots i').count()) === 1, 8000, 'the fragment dot');
   assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'the sleep track keeps playing after a recording');
@@ -281,7 +290,10 @@ try {
   await page.locator('#b-detail').fill('Warm light and bread on the table');
   await page.locator('[data-act="write"]').click();
   await until(() => page.locator('#own-scenes .pick').count(), 8000, 'the new scene in the list');
-  assert.ok((await page.locator('#tonight').innerText()).includes('Template scene made on this phone, no AI'));
+  const tonightText = await page.locator('#tonight').innerText();
+  assert.ok(tonightText.includes('Template scene made on this phone, no AI'));
+  assert.ok(tonightText.includes("Think of the word, Grandma's kitchen"), 'the template scene says to think of the word');
+  assert.doesNotMatch(tonightText, /imagine|visuali[sz]e|look closely|picture (it|the|yourself)/i, 'no scene tells the user to picture it');
   const built = (await store()).scenes[0];
   assert.equal(built.anchor, "Grandma's kitchen");
   await until(async () => typeof (await store()).scenes[0].word === 'string', 15000, 'the spoken word for the new anchor');
