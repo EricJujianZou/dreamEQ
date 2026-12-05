@@ -1,16 +1,21 @@
-// Dream API: writes tonight's scene and reads the morning report with Claude.
+// Dream API: writes tonight's scene and reads the morning report with Claude,
+// and speaks a scene's anchor word for the sleep track.
 // Without ANTHROPIC_API_KEY every AI route answers 503 and the phone uses its
-// on-device fallback. With a key, every call needs the passcode header.
+// on-device fallback. With a key, every AI call needs the passcode header.
 //
 // Env: ANTHROPIC_API_KEY, DREAM_PASSCODE, DREAM_PORT (8806), DREAM_MODEL
-// (claude-opus-5-5), DREAM_DAILY_CAP (300), DREAM_STATIC (serve ../web at
-// /dream/ for local tests; nginx serves the files in production).
+// (claude-opus-5-5), DREAM_DAILY_CAP (300), DREAM_DATA (word cache folder),
+// DREAM_STATIC (serve ../web at /dream/ for local tests; nginx serves the
+// files in production). Voice settings are in voice.mjs.
 import http from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { timingSafeEqual } from 'node:crypto';
+import { readFile, writeFile, mkdir } from 'node:fs/promises';
+import { timingSafeEqual, createHash } from 'node:crypto';
 import path from 'node:path';
+import os from 'node:os';
 import Anthropic from '@anthropic-ai/sdk';
+import { speak, cleanWord, SPEAKER } from './voice.mjs';
 
+const WORDS = path.join(process.env.DREAM_DATA || path.join(os.homedir(), 'data/dream'), 'words');
 const PORT = Number(process.env.DREAM_PORT || 8806);
 const MODEL = process.env.DREAM_MODEL || 'claude-opus-5-5';
 const PASS = process.env.DREAM_PASSCODE || '';
@@ -20,26 +25,27 @@ const KEY = process.env.ANTHROPIC_API_KEY || '';
 const client = KEY ? new Anthropic() : null;
 
 const SCENE_SYSTEM = `You write a scene that one person will picture tonight as they fall asleep, so that it may come back in a dream.
+The scene is built around ONE anchor: a single place, thing or person, such as a mountain, the sea, a house or a named person.
+If they give an anchor, keep it exactly as written. If they give only a description or a past dream, choose the one anchor from it that is easiest to picture, as a short word or name of one to three words ("The lake", "Grandma", "The red car").
 Write about 150 words, in the second person and the present tense ("You are standing...").
-Make it sensory and calm: what they see, hear, feel on their skin and smell, in slow, plain sentences.
+Make it sensory and calm: what they see, hear, feel on their skin and smell, in slow, plain sentences. The anchor is at the center of every sentence.
 It is a scene to picture, not a task list: no steps, no instructions, no advice.
-Use the place, the person and the problem they give you. Keep their details exact. The problem is present in the scene and feels light and solvable.
-Near the end, a soft sound rings once somewhere in the scene and the person notices it belongs to this place.
-Never mention health, therapy, treatment or medical words. Never mention sleep or bedtime.
-Also give a title of two to four words, taken from their own details.`;
+Use the details they give you and keep them exact.
+Near the end, a soft sound rings once somewhere in the scene and the person notices it belongs to the anchor.
+Never mention health, therapy, treatment or medical words. Never mention sleep or bedtime.`;
 
 const ANALYZE_SYSTEM = `You read a dream report that a person spoke out loud just after waking. Speech to text may have made small errors.
 Give the dream a title of two to five words from its own content.
 Extract tags that appear in the report itself: people, places, feelings and objects. Use short lowercase phrases of one to three words, at most 6 per list, no duplicates. Leave a list empty when the report has none.
-If a scene from last night is given, judge whether it showed up in the dream:
-"yes" when its place, person or problem clearly appears; "partly" when a piece or the theme of it appears; "no" when nothing of it appears.
+If an anchor from last night is given, judge whether it showed up in the dream:
+"yes" when the anchor itself clearly appears; "partly" when a piece of it, its scene or something close to it appears; "no" when nothing of it appears.
 evidence is the one sentence from the report, copied word for word, that decided your verdict most. Use an empty string when there is none.
-If no scene is given, the verdict is "none" and evidence is an empty string.`;
+If no anchor is given, the verdict is "none" and evidence is an empty string.`;
 
 const SCENE_SCHEMA = {
   type: 'object',
-  properties: { title: { type: 'string' }, scene: { type: 'string' } },
-  required: ['title', 'scene'],
+  properties: { anchor: { type: 'string' }, scene: { type: 'string' } },
+  required: ['anchor', 'scene'],
   additionalProperties: false,
 };
 
@@ -87,6 +93,24 @@ function allowed(ip) {
   return true;
 }
 
+// The spoken word costs no key, so it needs no passcode, but it runs a local
+// process: 12 new words per address per minute, 500 per day for all callers.
+const wordIp = new Map();
+let wordDay = '';
+let wordCount = 0;
+function wordAllowed(ip) {
+  const now = Date.now();
+  const today = new Date().toISOString().slice(0, 10);
+  if (today !== wordDay) { wordDay = today; wordCount = 0; wordIp.clear(); }
+  if (wordCount >= 500) return false;
+  const recent = (wordIp.get(ip) || []).filter((t) => now - t < 60_000);
+  if (recent.length >= 12) return false;
+  recent.push(now);
+  wordIp.set(ip, recent);
+  wordCount++;
+  return true;
+}
+
 function passOk(given) {
   if (!PASS) return false; // fail closed
   const a = Buffer.from(String(given || ''));
@@ -121,21 +145,26 @@ const tidy = (arr) => [...new Set((arr || []).map((t) => clean(t, 40).toLowerCas
 
 const routes = {
   async scene(body) {
-    const input = clean(body.input, 2000);
-    if (!input) throw Object.assign(new Error('empty'), { status: 400 });
-    const fromDream = body.fromDream ? 'This is a dream they had before and want to have again. Keep its place, people and feeling.\n\n' : '';
-    const out = await ask(SCENE_SYSTEM, `${fromDream}${input}`, SCENE_SCHEMA, 2000);
-    return { title: clean(out.title, 60), scene: clean(out.scene, 2400), source: 'ai' };
+    const anchor = clean(body.anchor, 40);
+    const detail = clean(body.detail, 2000);
+    if (!anchor && !detail) throw Object.assign(new Error('empty'), { status: 400 });
+    const parts = [];
+    if (body.fromDream) parts.push('This is a dream they had before and want to have again. Keep its place, people and feeling.');
+    if (anchor) parts.push(`Anchor: ${anchor}`);
+    if (detail) parts.push(`${body.fromDream ? 'The dream' : 'Details'}: ${detail}`);
+    const out = await ask(SCENE_SYSTEM, parts.join('\n\n'), SCENE_SCHEMA, 2000);
+    return { anchor: anchor || clean(out.anchor, 40), scene: clean(out.scene, 2400), source: 'ai' };
   },
   async analyze(body) {
     const transcript = clean(body.transcript, 6000);
     if (!transcript) throw Object.assign(new Error('empty'), { status: 400 });
+    const anchor = clean(body.anchor, 40);
     const scene = clean(body.scene, 2400);
-    const user = scene
-      ? `Last night's scene:\n${scene}\n\nMorning report:\n${transcript}`
-      : `No scene last night.\n\nMorning report:\n${transcript}`;
+    const user = anchor
+      ? `Last night's anchor: ${anchor}\nIts scene:\n${scene}\n\nMorning report:\n${transcript}`
+      : `No anchor last night.\n\nMorning report:\n${transcript}`;
     const out = await ask(ANALYZE_SYSTEM, user, ANALYZE_SCHEMA, 1500);
-    const verdict = scene && out.verdict !== 'none' ? out.verdict : null;
+    const verdict = anchor && out.verdict !== 'none' ? out.verdict : null;
     return {
       title: clean(out.title, 60),
       tags: { people: tidy(out.people), places: tidy(out.places), feelings: tidy(out.feelings), objects: tidy(out.objects) },
@@ -146,7 +175,7 @@ const routes = {
   },
 };
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.webmanifest': 'application/manifest+json' };
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -154,6 +183,20 @@ const server = http.createServer(async (req, res) => {
   try {
     if (url.pathname === '/dream/api/health') {
       return send(res, 200, { ai: Boolean(client && PASS), model: client ? MODEL : null, pass: passOk(req.headers['x-dream-pass']) });
+    }
+    if (url.pathname === '/dream/api/word') {
+      const text = cleanWord(url.searchParams.get('text'));
+      if (!text) return send(res, 400, { error: 'empty' });
+      const file = path.join(WORDS, `${createHash('sha1').update(`${SPEAKER}|${text.toLowerCase()}`).digest('hex').slice(0, 20)}.wav`);
+      let wav = await readFile(file).catch(() => null);
+      if (!wav) {
+        if (!wordAllowed(ip)) return send(res, 429, { error: 'slow down' });
+        wav = await speak(text);
+        await mkdir(WORDS, { recursive: true });
+        await writeFile(file, wav);
+      }
+      res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'public, max-age=31536000, immutable' });
+      return res.end(wav);
     }
     const m = url.pathname.match(/^\/dream\/api\/(scene|analyze)$/);
     if (m) {

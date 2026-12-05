@@ -1,5 +1,6 @@
 // On-device fallback for when the AI server has no key or cannot be reached:
-// a template scene, keyword tags and the closest line. The verdict stays manual.
+// a template scene around the anchor, keyword tags and the line that names
+// the anchor. The answer stays the user's own tap.
 // No browser globals, so Node tests can import it.
 
 const SWAPS = [
@@ -24,23 +25,47 @@ function clip(text, words) {
   return w.length <= words ? text : w.slice(0, words).join(' ');
 }
 
-export function localScene(input) {
-  const core = clip(sentences(toSecondPerson(input)).slice(0, 2).join(' '), 40)
-    .replace(/[.!?]+$/, '')
-    .replace(/^\w/, (c) => c.toLowerCase())
-    .replace(/([.!?]\s+)([a-z])/g, (m, a, b) => a + b.toUpperCase());
+// The anchor as it reads inside a sentence: "The sea" becomes "the sea",
+// names stay as written.
+export function inline(anchor) {
+  return String(anchor || '').replace(/^(The|A|An|My|Your|Our)\b/, (m) => m.toLowerCase());
+}
+
+const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
+
+// Pick one anchor from free text: a place first, then an object, a person,
+// then the first content words.
+export function anchorFrom(text) {
+  const tags = keywordTags(text);
+  const pick = tags.places[0] || tags.objects[0];
+  if (pick) return `The ${pick}`;
+  if (tags.people[0]) return /^[A-Z]/.test(tags.people[0]) ? tags.people[0] : `Your ${tags.people[0]}`;
+  return titleFrom(text).split(' ').slice(0, 2).join(' ');
+}
+
+// A template scene built around one anchor, with the user's detail in the
+// middle when there is some.
+export function localScene({ anchor = '', detail = '' } = {}) {
+  const a = (anchor || anchorFrom(detail)).trim().slice(0, 40) || 'This place';
+  const it = inline(a);
+  const core = detail
+    ? clip(sentences(toSecondPerson(detail)).slice(0, 2).join(' '), 40)
+      .replace(/[.!?]+$/, '')
+      .replace(/^\w/, (c) => c.toUpperCase())
+      .replace(/([.!?]\s+)([a-z])/g, (m, x, y) => x + y.toUpperCase())
+    : '';
   const scene = [
-    `Let the room go quiet. You are already there: ${core}.`,
+    `Let the room go quiet. ${cap(it)} is right here, close enough to touch.`,
+    core ? `${core}.` : '',
+    'Take your time and look closely at the colors and the way the light falls.',
     'Feel the ground under your feet and the temperature of the air on your skin.',
-    'Look slowly to your left, then to your right, and take in the colors, the edges and the way the light falls.',
-    'Breathe in and notice what this place smells like.',
-    'If someone is with you, let them turn toward you, and see their face clearly, close enough to touch.',
-    'Whatever needs solving is here too, and it does not feel heavy.',
-    'You walk toward it with your hands open, curious, and look at it from a side you have not seen before.',
-    'Somewhere near you, a soft sound rings once. It belongs to this place.',
-    'Each time you hear it, the scene comes back a little brighter, and you remember where you are.',
-  ].join(' ');
-  return { title: titleFrom(input), scene, source: 'local' };
+    'Breathe in slowly and notice what the air smells like here.',
+    'Everything is calm, and nothing needs to happen yet.',
+    `You move a little closer to ${it}, and every detail grows sharper.`,
+    `Somewhere near you, a soft sound rings once. It belongs to ${it}.`,
+    `Each time you hear it, ${it} comes back a little brighter, and you remember where you are.`,
+  ].filter(Boolean).join(' ');
+  return { anchor: a, scene, source: 'local' };
 }
 
 export function titleFrom(text) {
@@ -112,11 +137,23 @@ export function closestLine(transcript, scene) {
   return best;
 }
 
-export function localAnalysis(transcript, plan) {
+// The transcript sentence that names the anchor, else the one closest to its scene.
+export function anchorLine(transcript, anchor, scene = '') {
+  const stop = new Set(STOP);
+  const key = wordsOf(anchor || '').filter((w) => !stop.has(w) && w.length > 2);
+  if (key.length) {
+    const hit = sentences(transcript).find((s) => wordsOf(s).some((w) => key.includes(w) || key.includes(w.replace(/s$/, ''))));
+    if (hit) return hit;
+  }
+  return scene ? closestLine(transcript, scene) : '';
+}
+
+export function localAnalysis(transcript, night) {
   return {
+    title: titleFrom(transcript),
     tags: keywordTags(transcript),
     verdict: null,
-    evidence: plan ? closestLine(transcript, plan.input || '') || closestLine(transcript, plan.scene || '') : '',
+    evidence: night && night.anchor ? anchorLine(transcript, night.anchor, night.scene) : '',
     source: 'local',
   };
 }

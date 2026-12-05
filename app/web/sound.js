@@ -1,7 +1,8 @@
 // Scene sounds and the sleep track.
 // Every scene gets one short soft sound made from a seed, so the same seed
 // always gives the same sound. The sleep track is one WAV file: silence for the
-// delay, then the sound about every 3 minutes for 30 minutes, then the end.
+// delay, then a cue about every 3 minutes for 30 minutes, then the end. A cue
+// is the scene's anchor word spoken quietly, a short gap, then the sound.
 // iOS Safari keeps a playing <audio> element going when the phone locks, but it
 // stops timers, so the cue times live inside the audio file and not in setTimeout.
 // This module has no browser globals, so Node tests can import it.
@@ -135,13 +136,102 @@ export function cueTimes({ delaySec, spacingSec = 180, windowSec = 1800 }) {
   return times;
 }
 
-export const DEMO = { delaySec: 10, spacingSec: 5, windowSec: 45 };
+export const DEMO = { delaySec: 10, spacingSec: 5, windowSec: 40 };
 export const SLEEP = { spacingSec: 180, windowSec: 1800 };
+export const WORD_GAP = 0.35; // seconds between the spoken word and the sound
+
+// Read a 16-bit PCM WAV (mono or the first channel) into floats.
+export function parseWav(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tag = (o) => String.fromCharCode(bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]);
+  if (tag(0) !== 'RIFF' || tag(8) !== 'WAVE') throw new Error('not a wav');
+  let o = 12, rate = 0, channels = 1, bits = 16;
+  while (o + 8 <= bytes.length) {
+    const id = tag(o), size = v.getUint32(o + 4, true);
+    if (id === 'fmt ') {
+      channels = v.getUint16(o + 10, true);
+      rate = v.getUint32(o + 12, true);
+      bits = v.getUint16(o + 22, true);
+    } else if (id === 'data') {
+      if (bits !== 16 || !rate) throw new Error('need 16-bit pcm');
+      const end = Math.min(bytes.length, o + 8 + size);
+      const n = Math.floor((end - o - 8) / (2 * channels));
+      const out = new Float32Array(n);
+      for (let i = 0; i < n; i++) out[i] = v.getInt16(o + 8 + i * 2 * channels, true) / 32768;
+      return { rate, samples: out };
+    }
+    o += 8 + size + (size & 1);
+  }
+  throw new Error('no data chunk');
+}
+
+// Windowed-sinc resampler with a low-pass at 0.45 of the lower rate, so the
+// spoken word has no aliasing when it goes down to 8 kHz.
+export function resample(samples, from, to) {
+  if (from === to) return Float32Array.from(samples);
+  const ratio = from / to;
+  const n = Math.floor(samples.length / ratio);
+  const out = new Float32Array(n);
+  const cutoff = (0.45 * Math.min(from, to)) / from; // cycles per input sample
+  const half = 16 * Math.max(1, ratio);
+  for (let i = 0; i < n; i++) {
+    const center = i * ratio;
+    const lo = Math.max(0, Math.ceil(center - half));
+    const hi = Math.min(samples.length - 1, Math.floor(center + half));
+    let acc = 0;
+    for (let k = lo; k <= hi; k++) {
+      const x = k - center;
+      const sinc = x === 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * x) / (Math.PI * x);
+      const win = 0.5 + 0.5 * Math.cos((Math.PI * x) / half);
+      acc += samples[k] * sinc * win;
+    }
+    out[i] = acc;
+  }
+  return out;
+}
+
+// Turn a spoken word recording into a cue part: resample, trim the silence at
+// both ends, set the peak to 1 and soften the edges.
+export function prepareWord(samples, fromRate, rate = RATE) {
+  const x = resample(samples, fromRate, rate);
+  let peak = 0;
+  for (const s of x) peak = Math.max(peak, Math.abs(s));
+  if (peak === 0) return null;
+  const gate = peak * 0.03;
+  let a = 0, b = x.length - 1;
+  while (a < b && Math.abs(x[a]) < gate) a++;
+  while (b > a && Math.abs(x[b]) < gate) b--;
+  a = Math.max(0, a - Math.round(0.02 * rate));
+  b = Math.min(x.length - 1, b + Math.round(0.06 * rate));
+  const out = x.slice(a, b + 1);
+  const fadeIn = Math.round(0.01 * rate), fadeOut = Math.round(0.05 * rate);
+  for (let i = 0; i < out.length; i++) {
+    let g = 1 / peak;
+    if (i < fadeIn) g *= i / fadeIn;
+    if (out.length - 1 - i < fadeOut) g *= (out.length - 1 - i) / fadeOut;
+    out[i] *= g;
+  }
+  return out;
+}
+
+// One cue: the anchor word spoken quietly, a short gap, then the scene's sound
+// with its fade-in. Without a word the cue is the sound alone.
+export function cuePcm(sound, word, { rate = RATE, gain = 0.16, fadeInSec = 1.2, wordGain = 0.14 } = {}) {
+  const s = toPcm16(sound, gain, fadeInSec, rate);
+  if (!word || !word.length) return { pcm: s, soundOffsetSec: 0 };
+  const w = toPcm16(word, wordGain, 0, rate);
+  const gap = Math.round(WORD_GAP * rate);
+  const pcm = new Int16Array(w.length + gap + s.length);
+  pcm.set(w, 0);
+  pcm.set(s, w.length + gap);
+  return { pcm, soundOffsetSec: (w.length + gap) / rate };
+}
 
 // Build a WAV as a list of parts for new Blob(parts). Silence reuses one
 // zero buffer, so the parts stay small in memory until the Blob is made.
-export function buildTrack(cue, times, { rate = RATE, gain = 0.16, fadeInSec = 1.2, tailSec = 0.6 } = {}) {
-  const pcm = toPcm16(cue, gain, fadeInSec, rate);
+export function buildTrack(sound, times, { rate = RATE, gain = 0.16, fadeInSec = 1.2, tailSec = 0.6, word = null, wordGain = 0.14 } = {}) {
+  const { pcm, soundOffsetSec } = cuePcm(sound, word, { rate, gain, fadeInSec, wordGain });
   const second = new Int16Array(rate);
   const body = [];
   let cursor = 0; // samples written so far
@@ -166,21 +256,34 @@ export function buildTrack(cue, times, { rate = RATE, gain = 0.16, fadeInSec = 1
     durationSec: cursor / rate,
     bytes: 44 + cursor * 2,
     starts: starts.map((s) => s / rate),
+    soundOffsetSec,
+    cueSec: pcm.length / rate,
   };
 }
 
-export function sleepTrack(seed, { demo = false, delayMin = 15 } = {}) {
-  const plan = demo ? DEMO : { delaySec: delayMin * 60, ...SLEEP };
-  return buildTrack(renderCue(seed), cueTimes(plan), { gain: 0.16, fadeInSec: 1.2 });
+// The sleep plan for a scene. In demo speed a cue with a spoken word can run
+// past 5 seconds, so the spacing grows to keep 0.6 s of quiet between cues.
+export function sleepPlan(seed, { demo = false, delayMin = 15, word = null } = {}) {
+  const sound = renderCue(seed);
+  const cueSec = (sound.length + (word && word.length ? word.length + Math.round(WORD_GAP * RATE) : 0)) / RATE;
+  const plan = demo
+    ? { ...DEMO, spacingSec: Math.max(DEMO.spacingSec, Math.ceil(cueSec + 0.6)) }
+    : { delaySec: delayMin * 60, ...SLEEP };
+  return { sound, plan, times: cueTimes(plan) };
 }
 
-// Bed for rehearsal: the sound every few seconds under the narration.
-export function rehearsalBed(seed, { seconds = 240, every = 8 } = {}) {
+export function sleepTrack(seed, { demo = false, delayMin = 15, word = null } = {}) {
+  const { sound, plan, times } = sleepPlan(seed, { demo, delayMin, word });
+  return { ...buildTrack(sound, times, { gain: 0.16, fadeInSec: 1.2, word, wordGain: 0.14 }), plan };
+}
+
+// Bed for rehearsal: the word and the sound every few seconds under the narration.
+export function rehearsalBed(seed, { seconds = 240, every = 9, word = null } = {}) {
   const times = [];
   for (let t = 0.3; t < seconds; t += every) times.push(t);
-  return buildTrack(renderCue(seed), times, { gain: 0.32, fadeInSec: 0.4 });
+  return buildTrack(renderCue(seed), times, { gain: 0.32, fadeInSec: 0.4, word, wordGain: 0.3 });
 }
 
-export function previewTrack(seed) {
-  return buildTrack(renderCue(seed), [0.15], { gain: 0.6, fadeInSec: 0.2, tailSec: 0.3 });
+export function previewTrack(seed, word = null) {
+  return buildTrack(renderCue(seed), [0.15], { gain: 0.6, fadeInSec: 0.2, tailSec: 0.3, word, wordGain: 0.5 });
 }
