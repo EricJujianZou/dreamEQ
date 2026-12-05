@@ -1,0 +1,16 @@
+[Unit]
+Description=Dream demo API on 127.0.0.1:8806 (apps.ericzou.dev/dream/api/)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/home/ubuntu/apps/dream/server
+# The keys and the passcode: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PASSCODE.
+# The file is outside the repo, mode 600. The "-" lets the API start without it.
+EnvironmentFile=-/home/ubuntu/data/dream/secrets.env
+Environment=DREAM_PORT=8806
+ExecStart=/usr/bin/node server.mjs
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
