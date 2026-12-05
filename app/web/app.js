@@ -500,13 +500,19 @@ function stopRec() {
   clearInterval(rec.timer);
   const pending = rec.handle.stop(); // switches the audio session back to playback at once
   ui.rec = null;
+  const s = sleep;
+  const hold = s?.hold;
   // In the same tap when there is one. The 120 s limit and a locked phone have
   // no tap, so iOS may refuse and the screen asks for one.
   resumeSleep();
   paintAll();
   // Once more after the microphone is fully released, in case iOS paused the
-  // track again while it closed. A no-op when the track is already playing.
-  pending.then((out) => { resumeSleep(); return keepClip(rec, out); }).catch(() => {});
+  // track again while it closed. Nothing happens when the track is playing.
+  pending.then((out) => {
+    if (hold && sleep === s && !s.hold && !s.done && sleepAudio.paused) s.hold = hold;
+    resumeSleep();
+    return keepClip(rec, out);
+  }).catch(() => {});
 }
 async function keepClip(rec, out) {
   if (rec.target === 'detail') { keepDetail(out); return; }

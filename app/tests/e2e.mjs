@@ -344,6 +344,150 @@ try {
   step(`a failed upload keeps the clip; after a reload it retries and ElevenLabs text arrives (mock saw model_id scribe_v3, file ${mockCalls[1].file}, xi-api-key)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx2.close();
+
+  // ---------- Part 3: the sleep track after a recording, iPhone rules ----------
+  // Stand-ins for iOS Safari: opening the microphone pauses the sleep track,
+  // play() on the paused track is refused outside a tap and while the page is
+  // hidden, and the 120 s clip limit is cut to 3 s so the test reaches it.
+  const ctx3 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  await ctx3.addInitScript(() => {
+    let inTap = false;
+    window.addEventListener('click', (e) => { if (e.isTrusted) { inTap = true; setTimeout(() => { inTap = false; }, 0); } }, true);
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => (hidden ? 'hidden' : 'visible') });
+    window.__setHidden = (h) => { hidden = h; document.dispatchEvent(new Event('visibilitychange')); };
+    window.__refused = 0;
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.id === 'sleep-audio' && this.paused && (!inTap || hidden)) { window.__refused++; return Promise.reject(new DOMException('needs a tap', 'NotAllowedError')); }
+      return play.call(this);
+    };
+    window.__denyMic = false;
+    const gum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+    navigator.mediaDevices.getUserMedia = async (c) => {
+      document.querySelector('#sleep-audio')?.pause();
+      // The answer to the permission prompt comes later and is not a tap.
+      if (window.__denyMic) { await new Promise((r) => setTimeout(r, 300)); throw new DOMException('denied', 'NotAllowedError'); }
+      return gum(c);
+    };
+    // Optional: the track pauses again when the microphone closes.
+    window.__repause = false;
+    const stopTrack = MediaStreamTrack.prototype.stop;
+    MediaStreamTrack.prototype.stop = function () { if (window.__repause) document.querySelector('#sleep-audio')?.pause(); return stopTrack.call(this); };
+    const st = window.setTimeout;
+    window.setTimeout = (fn, ms, ...a) => st(fn, ms === 120000 ? 3000 : ms, ...a);
+    window.__nudges = 0;
+    navigator.vibrate = () => { window.__nudges++; return true; };
+    window.Notification = class { constructor() { window.__nudges++; } static requestPermission() { window.__nudges++; return Promise.resolve('denied'); } };
+  });
+  const p3 = await ctx3.newPage();
+  p3.on('pageerror', (e) => errors.push(e.message));
+  const rec3 = '#sleep-view .nv-rec';
+  const state3 = () => p3.locator('#nv-state').getAttribute('data-state');
+  const track3 = () => p3.evaluate(() => { const a = document.querySelector('#sleep-audio'); return { at: a.currentTime, paused: a.paused, now: Date.now() }; });
+  const playing3 = () => p3.evaluate(() => [...document.querySelectorAll('audio')].filter((a) => !a.paused).map((a) => a.id));
+  // Resumed where it would be had nothing paused it: the position when the
+  // recording started plus the time since. Cue times stay on the track's clock.
+  const caughtUp = async (before, what) => {
+    await until(async () => !(await track3()).paused, 3000, `${what}: the track to play again`);
+    const t = await track3();
+    const want = before.at + (t.now - before.now) / 1000;
+    assert.ok(Math.abs(t.at - want) < 0.75, `${what}: track at ${t.at.toFixed(2)} s, expected about ${want.toFixed(2)} s`);
+    await until(async () => (await state3()) !== 'tap', 2000, `${what}: the screen to leave "Tap to resume cues"`);
+    return t.at;
+  };
+  const startRec3 = async () => {
+    const before = await track3();
+    assert.equal(before.paused, false, 'the track plays before the recording');
+    await p3.locator(rec3).click();
+    await until(() => p3.locator(`${rec3}.on`).count(), 5000, 'recording to start');
+    return before;
+  };
+  await p3.goto(B);
+  await p3.waitForLoadState('networkidle');
+  await p3.locator('#open-settings').click();
+  await p3.locator('#demo').check({ force: true });
+  await p3.locator('[data-act="close-sheet"]').click();
+  await p3.locator('[data-act="pick"][data-id="preset:sea"]').click();
+  await p3.locator('[data-act="start"]').click();
+  await sleep(400);
+  assert.deepEqual(await playing3(), ['sleep-audio'], 'Start sleep is a tap, so the track plays');
+
+  // 1. Stop by tap: the track resumes in the same tap.
+  let before = await startRec3();
+  assert.equal((await track3()).paused, true, 'the stand-in microphone paused the track');
+  await sleep(1500);
+  await p3.locator(rec3).click();
+  const at1 = await caughtUp(before, 'stop by tap');
+  assert.equal(await p3.evaluate(() => window.__refused), 0, 'no play was refused');
+
+  // 2. The 120 s limit (3 s here) stops it with no tap: iOS refuses the play.
+  before = await startRec3();
+  await until(async () => (await state3()) === 'tap', 8000, '"Tap to resume cues" after the clip limit');
+  assert.equal(await p3.locator(`${rec3}.on`).count(), 0, 'the limit ended the recording');
+  assert.ok((await p3.evaluate(() => window.__refused)) >= 1, 'the play was refused, not skipped');
+  assert.equal(await p3.locator('#nv-state').innerText(), 'Tap to resume cues');
+  assert.deepEqual(await playing3(), [], 'nothing plays while it waits for the tap');
+  const tapBox = await p3.locator('#nv-state').boundingBox();
+  const tapW = await p3.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+  const tapFit = await p3.locator('#sleep-view').evaluate((el) => [el.scrollHeight, el.clientHeight]);
+  widths.push(['Sleep screen, tap to resume', tapW]);
+  assert.ok(tapW <= W && tapBox.x >= 0 && tapBox.x + tapBox.width <= W && tapBox.height <= 46, `"Tap to resume cues" fits on one line (${tapBox.width.toFixed(0)} by ${tapBox.height.toFixed(0)} px)`);
+  assert.ok(tapFit[0] <= tapFit[1], `the sleep screen still fits without scrolling (${tapFit[0]} in ${tapFit[1]} px)`);
+  await sleep(1000);
+  await p3.locator('.nv-anchor').click(); // a tap on the screen, not on a control
+  const at2 = await caughtUp(before, 'the clip limit');
+
+  // 3. The phone locks during a recording: the clip is saved, the play is refused
+  // while hidden, coming back without a tap still waits, and a tap resumes.
+  before = await startRec3();
+  await sleep(800);
+  await p3.evaluate(() => window.__setHidden(true));
+  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after the phone locks');
+  assert.equal(await p3.locator(`${rec3}.on`).count(), 0, 'locking the phone ended the recording');
+  await p3.evaluate(() => window.__setHidden(false));
+  await sleep(300);
+  assert.equal(await state3(), 'tap', 'back on screen with no tap, it still waits for one');
+  assert.deepEqual(await playing3(), []);
+  await sleep(700);
+  await p3.locator('#nv-state').click();
+  const at3 = await caughtUp(before, 'a locked phone');
+  await until(async () => (await p3.locator('.nv-dots i').count()) === 3, 8000, 'three saved fragments');
+
+  // 4. The microphone is refused: the track was paused for nothing and comes back.
+  await p3.evaluate(() => { window.__denyMic = true; });
+  before = await startRec3();
+  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after a refused microphone');
+  assert.match(await p3.locator('#sleep-view .nv-note').innerText(), /microphone is blocked/);
+  await sleep(500);
+  await p3.locator('.nv-anchor').click();
+  const at4 = await caughtUp(before, 'a refused microphone');
+
+  // 5. A tap that comes after the track would have ended does not start cues late.
+  await p3.evaluate(() => { const a = document.querySelector('#sleep-audio'); a.currentTime = a.duration - 1; });
+  await startRec3();
+  await until(async () => (await state3()) === 'tap', 5000, 'tap state near the end');
+  await sleep(1500);
+  await p3.locator('.nv-anchor').click();
+  await until(async () => (await state3()) === 'done', 3000, 'the cues to count as finished');
+  assert.deepEqual(await playing3(), [], 'no late cues');
+
+  // 6. Stop by tap, then the track pauses again as the microphone closes.
+  await p3.evaluate(() => { window.__denyMic = false; window.__repause = true; });
+  await p3.locator('[data-act="cue-now"]').click();
+  await until(async () => (await state3()) === 'cues', 3000, 'cues after Play cue now');
+  before = await startRec3();
+  await sleep(1200);
+  await p3.locator(rec3).click();
+  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after the microphone closed');
+  await sleep(500);
+  await p3.locator('.nv-anchor').click();
+  await caughtUp(before, 'a pause as the microphone closed');
+  assert.equal(await p3.evaluate(() => window.__nudges), 0, 'nothing vibrates or notifies');
+  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play shows "Tap to resume cues" and the next tap resumes`);
+  assert.deepEqual(errors, [], 'no page errors');
+  await ctx3.close();
 } catch (err) {
   failed = err;
 } finally {
