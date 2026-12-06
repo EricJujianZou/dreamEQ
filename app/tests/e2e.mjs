@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sleepPlan, parseWav, prepareWord, RATE } from '../web/sound.js';
 import { PRESETS } from '../web/presets.js';
+import { WEB_HEADERS } from '../server/parts.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(HERE, '..');
@@ -111,6 +112,10 @@ const D = `http://127.0.0.1:${PORT_D}/dream/`;
 
 const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
 let failed = null;
+// Every page runs under the same security headers as production (F13). Any
+// line the browser logs about the policy fails the run at the end.
+const cspErrors = [];
+const watch = (c) => { c.on('console', (m) => { if (/Content Security Policy/i.test(m.text())) cspErrors.push(m.text().slice(0, 200)); }); return c; };
 // Rows in the clip store (voice clips and pictures) of one page.
 const idbAll = (pg) => pg.evaluate(() => new Promise((res, rej) => {
   const r = indexedDB.open('dream-clips', 1);
@@ -225,7 +230,7 @@ try {
   step('the word cache keeps at most DREAM_WORD_CACHE files and still answers past it');
 
   // ---------- Part 1: no keys, the phone fallbacks ----------
-  const ctx = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   // A stand-in for the phone's speech recognition, so the fallback text is predictable.
   await ctx.addInitScript(() => {
     class FakeSR {
@@ -253,8 +258,20 @@ try {
     await page.locator(sel).click();
   };
 
-  await page.goto(B);
+  const fontHosts = [];
+  page.on('request', (r) => { if (/fonts\.(googleapis|gstatic)\.com/.test(r.url())) fontHosts.push(r.url()); });
+  const first = await page.goto(B);
   await page.waitForLoadState('networkidle');
+  // F13: the test server sends the production headers; nginx has the same list.
+  const conf = await readFile(path.join(APP, 'deploy/nginx-dream.conf'), 'utf8');
+  for (const [k, v] of Object.entries(WEB_HEADERS)) {
+    assert.equal(first.headers()[k], v, `the page is served with ${k}`);
+    assert.ok(conf.toLowerCase().includes(`add_header ${k} "${v}" always;`.toLowerCase()), `nginx sends the same ${k}`);
+  }
+  // F20: the fonts come from the app's own folder.
+  const fams = await page.evaluate(() => document.fonts.ready.then(() => [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/"/g, '')))].sort()));
+  for (const f of ['Newsreader', 'Public Sans']) assert.ok(fams.includes(f), `${f} loads`);
+  assert.deepEqual(fontHosts, [], 'no request to Google Fonts');
   assert.equal(await page.locator('main textarea, main input').count(), 0, 'Tonight opens on a list, not a text box');
   assert.equal(await page.locator('#preset-scenes .pick').count(), 8);
   assert.equal(await page.locator('#dock').isVisible(), false);
@@ -495,7 +512,7 @@ try {
   await ctx.close();
 
   // ---------- Part 2: ElevenLabs speech to text through the server ----------
-  const ctx2 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx2 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   const p2 = await ctx2.newPage();
   p2.on('pageerror', (e) => errors.push(e.message));
   const store2 = () => p2.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')));
@@ -618,7 +635,7 @@ try {
   // Stand-ins for iOS Safari: opening the microphone pauses the sleep track,
   // play() on the paused track is refused outside a tap and while the page is
   // hidden, and the 120 s clip limit is cut to 3 s so the test reaches it.
-  const ctx3 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx3 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   await ctx3.addInitScript(() => {
     let inTap = false;
     window.addEventListener('click', (e) => { if (e.isTrusted) { inTap = true; setTimeout(() => { inTap = false; }, 0); } }, true);
@@ -785,7 +802,7 @@ try {
   await ctx3.close();
 
   // ---------- Part 4: saved data this version cannot read (F3) ----------
-  const ctx4 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx4 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   // Phone storage that refuses audio while __blockIdb is on, like a full phone.
   await ctx4.addInitScript(() => {
     window.__blockIdb = false;
@@ -851,6 +868,8 @@ try {
   step(`when the phone storage refuses a clip, the audio stays in memory and plays, the screen says it is not saved, and Save again keeps it (${saved5[0].size} bytes)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx4.close();
+  assert.deepEqual(cspErrors, [], 'no part of the app is blocked by the security policy');
+  step(`every page runs under the production security headers with nothing blocked, and the fonts load from the app (${fams.join(', ')})`);
 } catch (err) {
   failed = err;
 } finally {

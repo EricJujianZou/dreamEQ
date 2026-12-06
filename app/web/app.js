@@ -1102,7 +1102,7 @@ function entryView(n) {
     ${noteView(n)}
     ${analysisView(n)}
     ${n.scene ? `<details class="scene-fold"><summary>${icon('chev', 'ic sm')} Scene</summary><p>${esc(n.scene)}</p></details>` : ''}
-    ${n.answer !== NONE || n.scene ? `<button class="btn second" data-act="again" data-id="${n.id}" style="margin-top:16px">${icon('again', 'ic sm')} Dream this again</button>` : ''}
+    ${n.answer !== NONE || n.scene ? `<button class="btn second again" data-act="again" data-id="${n.id}">${icon('again', 'ic sm')} Dream this again</button>` : ''}
   </div>`;
 }
 // A night closed with the close button, or left for 20 hours, has no answer
@@ -1171,7 +1171,7 @@ function openSettings() {
     <div class="settings-row"><span class="name">Scene writing</span><span class="muted" id="ai-status">${writing}</span></div>
     <div class="settings-row"><span class="name">Transcription</span><span class="muted" id="stt-status">${stt}</span></div>
     <div class="settings-row"><span class="name">Pictures</span><span class="muted" id="pic-status">${pics}</span></div>
-    ${needPass ? `<div class="stack" style="padding:14px 0"><input type="password" id="pass" placeholder="Passcode" autocomplete="off" aria-label="Passcode"><button class="btn second" data-act="save-pass">Unlock</button></div>` : ''}
+    ${needPass ? `<div class="stack pass-box"><input type="password" id="pass" placeholder="Passcode" autocomplete="off" aria-label="Passcode"><button class="btn second" data-act="save-pass">Unlock</button></div>` : ''}
     <p>Your recordings and dreams stay on this phone. When transcription is on, each recording goes to ElevenLabs to become text. When scene writing is on, the words you write or say go to Claude to write the scene and read the dream. When you tap Make a picture, the words of that dream go to OpenAI, and the picture is kept on this phone. Visits and button taps are counted with Umami, without any dream text or audio.</p>
   </div>`;
   sheet.hidden = false;

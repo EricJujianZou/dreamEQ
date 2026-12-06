@@ -23,7 +23,7 @@ import path from 'node:path';
 import os from 'node:os';
 import Anthropic from '@anthropic-ai/sdk';
 import { speak, cleanWord, SPEAKER } from './voice.mjs';
-import { windowLimit, dayLimit, readBody, readJson, passMatches, staticFile } from './parts.mjs';
+import { windowLimit, dayLimit, readBody, readJson, passMatches, staticFile, WEB_HEADERS } from './parts.mjs';
 
 const WORDS = path.join(process.env.DREAM_DATA || path.join(os.homedir(), 'data/dream'), 'words');
 const PORT = Number(process.env.DREAM_PORT || 8806);
@@ -166,7 +166,7 @@ async function keepWord(file, wav) {
 }
 
 function send(res, status, body) {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   res.end(JSON.stringify(body));
 }
 
@@ -256,7 +256,7 @@ const routes = {
   },
 };
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.webmanifest': 'application/manifest+json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -305,7 +305,7 @@ const server = http.createServer(async (req, res) => {
       const file = staticFile(STATIC, rel);
       if (!file) return send(res, 403, { error: 'no' });
       const data = await readFile(file);
-      res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.writeHead(200, { ...WEB_HEADERS, 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
       return res.end(data);
     }
     send(res, 404, { error: 'not found' });

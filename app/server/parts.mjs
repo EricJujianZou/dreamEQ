@@ -65,6 +65,18 @@ export function passMatches(given, pass) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+// Security headers for the web files. nginx sends the same list in production
+// (deploy/nginx-dream.conf); the e2e test checks that the two lists match and
+// runs the whole app under this policy. Only the app's own files run, plus the
+// Umami analytics script; no other site may show the app in a frame.
+export const WEB_HEADERS = {
+  'content-security-policy': "default-src 'self'; script-src 'self' https://analytics.ugmi.ca; connect-src 'self' blob: https://analytics.ugmi.ca; img-src 'self' blob: data:; media-src 'self' blob: data:; font-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+  'permissions-policy': 'camera=(), geolocation=(), microphone=(self)',
+};
+
 // The file for a path under the web folder, or null when the path leaves it.
 // The check adds the separator, so a folder such as "web-old" next to "web"
 // does not pass.
