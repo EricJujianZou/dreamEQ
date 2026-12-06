@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,6 +31,7 @@ const PORT_B = BASE + 1; // no keys
 const PORT_MOCK = BASE + 2;
 const PORT_C = BASE + 3; // keys, for the limits; no call reaches a provider
 const PORT_D = BASE + 4; // keys, DREAM_REQUIRE_PASS=1
+const PORT_E = BASE + 5; // its own word cache, capped at one file
 const PASS = 'testpass';
 const MOCK_TEXT = 'I was on the beach and my sister was there';
 const ANY_FORM = 'Any form counts: a picture, a sound, a feeling, or you just knew.';
@@ -164,7 +165,15 @@ try {
   const hd = await (await fetch(`${D}api/health`)).json();
   assert.deepEqual([hd.stt, hd.pass], [true, false]);
   assert.equal((await (await fetch(`${D}api/health`, { headers: { 'x-dream-pass': PASS } })).json()).pass, true);
-  step('keyed routes need no passcode by default; DREAM_REQUIRE_PASS=1 brings back the 401');
+  // Ten wrong passcodes from one address stop the checks from it for the hour,
+  // on the health route too, so health cannot be used to guess.
+  const guesser = { 'x-forwarded-for': '203.0.113.9' };
+  for (let i = 0; i < 6; i++) assert.equal((await tiny(D, { ...guesser, 'x-dream-pass': `guess${i}` })).status, 401);
+  for (let i = 6; i < 10; i++) assert.equal((await (await fetch(`${D}api/health`, { headers: { ...guesser, 'x-dream-pass': `guess${i}` } })).json()).pass, false);
+  assert.equal((await tiny(D, { ...guesser, 'x-dream-pass': PASS })).status, 429, 'after 10 wrong passcodes the right one is refused too');
+  assert.equal((await (await fetch(`${D}api/health`, { headers: { ...guesser, 'x-dream-pass': PASS } })).json()).pass, false);
+  assert.equal((await tiny(D, { 'x-forwarded-for': '203.0.113.10', 'x-dream-pass': PASS })).status, 400, 'another address is not affected');
+  step('keyed routes need no passcode by default; DREAM_REQUIRE_PASS=1 brings back the 401, and 10 wrong passcodes (on any route, health too) lock that address out');
 
   // Per address: 20 keyed calls an hour, 5 of them pictures. The address comes
   // from X-Forwarded-For, as nginx sets it. A refused call does not count.
@@ -201,6 +210,19 @@ try {
   assert.equal(word.headers.get('content-type'), 'audio/wav');
   assert.equal(Buffer.from(await word.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
   step('scene, analyze, transcribe and picture answer 503 with no key; the word endpoint returns a WAV; the start log says if pictures are on');
+
+  // The word cache has a cap (F12): past it, a new word is still sent but not kept.
+  const dataE = await mkdtemp(path.join(os.tmpdir(), 'dream-e2e-words-'));
+  await startServer(PORT_E, { DREAM_DATA: dataE, DREAM_WORD_CACHE: '1' });
+  const E = `http://127.0.0.1:${PORT_E}/dream/`;
+  for (const w of ['the lake', 'the hill']) {
+    const r = await fetch(`${E}api/word?text=${encodeURIComponent(w)}`);
+    assert.equal(r.status, 200);
+    assert.equal(Buffer.from(await r.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
+  }
+  assert.equal((await readdir(path.join(dataE, 'words'))).length, 1, 'the word cache stops at its cap');
+  await rm(dataE, { recursive: true, force: true });
+  step('the word cache keeps at most DREAM_WORD_CACHE files and still answers past it');
 
   // ---------- Part 1: no keys, the phone fallbacks ----------
   const ctx = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
@@ -516,6 +538,8 @@ try {
   await p2.locator('#dream-list [data-act="open"]').first().click();
   assert.equal(await p2.locator('.entry .clip-text').inputValue(), MOCK_TEXT);
   assert.equal(await p2.locator('.entry .clip .source').count(), 0, 'no fallback label on ElevenLabs text');
+  assert.match(procs[0].log(), /api\/transcribe 502 upstream 500/, 'the log keeps the status numbers');
+  assert.doesNotMatch(procs[0].log(), /try later/, 'the provider error text stays out of the log');
   step(`a failed upload keeps the clip; after a reload it retries and ElevenLabs text arrives (mock saw model_id scribe_v3, file ${mockCalls[1].file}, xi-api-key)`);
 
   // ---------- Dream picture through the server, with a mock OpenAI ----------

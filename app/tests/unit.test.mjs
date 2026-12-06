@@ -1,8 +1,11 @@
-// Unit tests for the parts of the app that hold no DOM: the store on the
-// phone. Run with: node --test tests/unit.test.mjs
+// Unit tests for the parts of the app that hold no DOM and make no calls:
+// the store on the phone and the server limits. Run with: npm run test:unit
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { KEY, OLD_KEY, BACKUP_PREFIX, readStore, openStore, emptyStore, backupKey } from '../web/store.js';
+import { windowLimit, dayLimit, readBody, readJson, passMatches, staticFile } from '../server/parts.mjs';
 
 // A Storage stand-in with an optional size limit, like localStorage.
 function fakeStorage(init = {}, { full = false } = {}) {
@@ -108,4 +111,52 @@ test('F3: the first version (v1) store is moved to the current shape', () => {
   assert.equal(out2.from, 'v1');
   assert.equal(out2.store.nights.length, 2);
   assert.equal(ls2.getItem(backupKey(raw)), raw);
+});
+
+// ---------- server parts (F8, F10, F11, F15) ----------
+test('server: a window limit counts per address and forgets after the window', () => {
+  const l = windowLimit(1000, 2);
+  l.add('a', 0); l.add('a', 10);
+  assert.equal(l.full('a', 20), true);
+  assert.equal(l.full('b', 20), false, 'another address has its own count');
+  assert.equal(l.full('a', 1005), false, 'the first call left the window');
+});
+
+test('server: a day limit starts again on the next UTC day', () => {
+  const d = dayLimit(2);
+  const t = Date.UTC(2026, 11, 5, 23, 0);
+  d.add(t); d.add(t);
+  assert.equal(d.full(t), true);
+  assert.equal(d.full(t + 2 * 3_600_000), false);
+});
+
+test('server: a body larger than the limit is a 413, and bad JSON is a 400', async () => {
+  const req = (parts) => {
+    const r = Object.assign(new EventEmitter(), { destroy() {} });
+    setImmediate(() => { for (const p of parts) r.emit('data', Buffer.from(p)); r.emit('end'); });
+    return r;
+  };
+  await assert.rejects(readBody(req(['12345', '67890']), 8), { status: 413 });
+  assert.equal((await readBody(req(['1234']), 8)).toString(), '1234');
+  await assert.rejects(readJson(req(['{bad'])), { status: 400 });
+  assert.deepEqual(await readJson(req([])), {});
+  assert.deepEqual(await readJson(req(['{"a":1}'])), { a: 1 });
+});
+
+test('server: the passcode check fails closed', () => {
+  assert.equal(passMatches('x', ''), false, 'no passcode set means no match');
+  assert.equal(passMatches('', ''), false);
+  assert.equal(passMatches('abc', 'abc'), true);
+  assert.equal(passMatches('abd', 'abc'), false);
+  assert.equal(passMatches(undefined, 'abc'), false);
+});
+
+test('server: static paths stay inside the web folder (F15)', () => {
+  const root = '/srv/web';
+  assert.equal(staticFile(root, 'index.html'), '/srv/web/index.html');
+  assert.equal(staticFile(root, 'words/a.wav'), '/srv/web/words/a.wav');
+  assert.equal(staticFile(root, '../web-old/x.js'), null, 'a folder next to it with the same start');
+  assert.equal(staticFile(root, '../../etc/passwd'), null);
+  assert.equal(staticFile(root, '/etc/passwd'), '/srv/web/etc/passwd', 'a leading slash stays inside');
+  assert.equal(staticFile('web', 'app.js'), path.resolve('web/app.js'), 'a relative folder works too');
 });
