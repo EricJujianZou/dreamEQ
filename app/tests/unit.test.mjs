@@ -5,6 +5,8 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { KEY, OLD_KEY, BACKUP_PREFIX, readStore, openStore, emptyStore, backupKey } from '../web/store.js';
+import { MIN, HOUR, openNightOf, closeKind, trackPos } from '../web/night.js';
+import { backoff, markFailed, MAX_TRIES, nextJob, nextWake } from '../web/queue.js';
 import { windowLimit, dayLimit, readBody, readJson, passMatches, staticFile } from '../server/parts.mjs';
 
 // A Storage stand-in with an optional size limit, like localStorage.
@@ -111,6 +113,57 @@ test('F3: the first version (v1) store is moved to the current shape', () => {
   assert.equal(out2.from, 'v1');
   assert.equal(out2.store.nights.length, 2);
   assert.equal(ls2.getItem(backupKey(raw)), raw);
+});
+
+// ---------- night rules and the text queue (F10, F17) ----------
+test('night: a night is open until an answer, a close, or 20 hours', () => {
+  const t = 1_000_000_000;
+  const n = { id: 'a', sleptAt: t, answer: null, clips: [] };
+  const free = { id: 'f', sleptAt: null };
+  assert.equal(openNightOf([free, n], t + HOUR), n, 'a free entry is skipped');
+  assert.equal(openNightOf([n], t + 20 * HOUR - 1), n);
+  assert.equal(openNightOf([n], t + 20 * HOUR), null, 'closed after 20 hours');
+  assert.equal(openNightOf([{ ...n, answer: 'no' }], t + 1), null);
+  assert.equal(openNightOf([{ ...n, closedAt: t + 5 }], t + 10), null);
+});
+
+test('night: a close within 3 minutes with nothing recorded drops the night', () => {
+  const t = 1_000_000_000;
+  const n = { sleptAt: t, clips: [] };
+  assert.equal(closeKind(n, t + 3 * MIN - 1, false), 'drop');
+  assert.equal(closeKind(n, t + 3 * MIN, false), 'close');
+  assert.equal(closeKind(n, t + 1000, true), 'close', 'a clip being recorded keeps it');
+  assert.equal(closeKind({ ...n, clips: [{}] }, t + 1000, false), 'close');
+});
+
+test('night: the track position comes from the night clock (F2)', () => {
+  const t = 1_000_000_000;
+  assert.equal(trackPos({ sleptAt: t }, t + 90_000), 90);
+  assert.equal(trackPos({ sleptAt: t, t0: t + 60_000 }, t + 90_000), 30, 'Play cue now moves t0');
+  assert.equal(trackPos({ sleptAt: t }, t - 5000), 0, 'never before the start');
+});
+
+test('queue: a failed send waits longer each time and stops after 6 tries', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 6].map((k) => backoff(k) / 1000), [30, 60, 120, 240, 480, 600]);
+  const c = { stt: 'queued', audio: true };
+  for (let i = 1; i < MAX_TRIES; i++) { markFailed(c, 0); assert.equal(c.stt, 'queued'); }
+  markFailed(c, 0);
+  assert.equal(c.stt, 'failed');
+  assert.equal(c.tries, MAX_TRIES);
+});
+
+test('queue: the next job skips clips that wait, have no audio or are done', () => {
+  const has = (c) => Boolean(c.audio);
+  const a = { id: 'a', stt: 'queued', audio: true, retryAt: 5000 };
+  const b = { id: 'b', stt: 'queued', audio: false };
+  const d = { id: 'd', stt: 'done', audio: true };
+  const e = { id: 'e', stt: 'queued', audio: true, retryAt: 0 };
+  const nights = [{ clips: [a, b, d] }, { clips: [e] }];
+  assert.equal(nextJob(nights, 1000, has).c, e);
+  assert.equal(nextJob(nights, 5000, has).c, a, 'a waiting clip goes once its time comes');
+  assert.equal(nextWake(nights, has), 5000);
+  assert.equal(nextJob([{ clips: [b, d] }], 1000, has), null);
+  assert.equal(nextJob([{ clips: [b] }], 1000, (c) => c.id === 'b').c, b, 'audio held in memory counts');
 });
 
 // ---------- server parts (F8, F10, F11, F15) ----------

@@ -7,10 +7,10 @@ import { PRESETS } from './presets.js';
 import { putClip, getClip } from './clips.js';
 import { startRecorder, canRecord, canDictate } from './recorder.js';
 import { KEY, openStore } from './store.js';
+import { lastNight as lastOf, openNightOf, closeKind, trackPos } from './night.js';
+import { nextJob as nextOf, markFailed, nextWake } from './queue.js';
 
 const DRAFT = 'dream.draft.v2';
-const MIN = 60 * 1000;
-const HOUR = 60 * MIN;
 const TITLES = { tonight: 'Tonight', journal: 'Journal' };
 const ANSWERS = [['yes', 'Yes'], ['partly', 'Partly'], ['no', 'No']];
 const NONE = 'none';
@@ -47,14 +47,13 @@ function saveDraft() {
 const sceneById = (id) => PRESETS.find((p) => p.id === id) || store.scenes.find((s) => s.id === id) || null;
 const nightById = (id) => store.nights.find((n) => n.id === id) || null;
 const selectedScene = () => sceneById(store.selected);
-const lastNight = () => store.nights.find((n) => n.sleptAt) || null;
+const lastNight = () => lastOf(store.nights);
 const when = (n) => n.sleptAt || n.createdAt;
 const nightText = (n) => [...(n.clips || []).map((c) => c.text), n.typed].map((s) => String(s || '').trim()).filter(Boolean).join('\n');
 const hasContent = (n) => Boolean(n.answer || nightText(n) || (n.clips || []).length);
 
-// A night stays open from Start sleep until one answer is tapped, whether that
-// is at 3 am or at 8 am. A night nobody answers closes by itself after 20 hours.
-function currentNight() { const n = lastNight(); return n && !n.answer && !n.closedAt && Date.now() - n.sleptAt < 20 * HOUR ? n : null; }
+// The open night (see night.js): open until one answer, or 20 hours.
+const currentNight = () => openNightOf(store.nights, Date.now());
 function newFreeEntry() {
   const id = uid();
   const n = { id, kind: 'free', createdAt: Date.now(), sleptAt: null, sceneId: null, anchor: '', scene: '', seed: hashString(id), answer: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null };
@@ -454,7 +453,6 @@ function loadTrack(n, word = null) {
 // The night clock: t0 is the time at which the track was at 0 s. It is set at
 // Start sleep and moved only by "Play cue now". Every resume and every reopen
 // puts the track at (now - t0), so cue times still come from the track.
-const nightT0 = (n) => n.t0 ?? n.sleptAt;
 function setSeek(at) {
   const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
   if (sleepAudio.readyState >= 1) seek();
@@ -471,7 +469,7 @@ async function rejoinNight(n) {
     const word = await trackWord(n);
     if (currentNight() !== n || ui.nightView !== n.id || (sleep && sleep.nightId === n.id)) return;
     loadTrack(n, word);
-    const pos = Math.max(0, (Date.now() - nightT0(n)) / 1000);
+    const pos = trackPos(n, Date.now());
     if (pos >= sleep.duration) { sleep.done = true; renderTrack(); return; }
     sleep.hold = { pos, at: Date.now() };
     resumeSleep();
@@ -549,7 +547,7 @@ sleepAudio.addEventListener('pause', () => {
 function playNow() {
   if (!sleep || ui.rec) return;
   const n = nightById(sleep.nightId);
-  if (!sleep.hold && sleepAudio.paused && n) sleep.hold = { pos: Math.max(0, (Date.now() - nightT0(n)) / 1000), at: Date.now() };
+  if (!sleep.hold && sleepAudio.paused && n) sleep.hold = { pos: trackPos(n, Date.now()), at: Date.now() };
   if (sleep.hold) resumeSleep();
   else sleepAudio.play().catch(() => {});
 }
@@ -620,7 +618,7 @@ function closeNight() {
   closeNightView();
   if (n && !n.answer) {
     // Closed within 3 minutes with nothing recorded: a mistap, so it is not kept.
-    if (!recording && !n.clips.length && Date.now() - n.sleptAt < 3 * MIN) store.nights = store.nights.filter((x) => x !== n);
+    if (closeKind(n, Date.now(), recording) === 'drop') store.nights = store.nights.filter((x) => x !== n);
     else n.closedAt = Date.now();
     save();
   }
@@ -788,11 +786,7 @@ async function keepDetail(out) {
 // later when an upload fails. The screen never waits for it.
 let queueRunning = false;
 let queueTimer = 0;
-function nextJob() {
-  const now = Date.now();
-  for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued' && hasAudio(c) && !(c.retryAt > now)) return { n, c };
-  return null;
-}
+const nextJob = () => nextOf(store.nights, Date.now(), hasAudio);
 async function runQueue() {
   if (queueRunning || !ui.stt) return;
   queueRunning = true;
@@ -809,9 +803,7 @@ async function runQueue() {
         c.stt = 'done';
         track('transcribed', { by: 'elevenlabs' });
       } catch (err) {
-        c.tries = (c.tries || 0) + 1;
-        c.retryAt = Date.now() + Math.min(10 * MIN, 15000 * 2 ** c.tries);
-        if (c.tries >= 6) c.stt = 'failed';
+        markFailed(c, Date.now());
         if (err.status === 401 || err.status === 503) ui.stt = false;
       } finally {
         ui.uploading.delete(c.id);
@@ -828,8 +820,8 @@ async function runQueue() {
 }
 function scheduleQueue() {
   clearTimeout(queueTimer);
-  const times = store.nights.flatMap((n) => (n.clips || []).filter((c) => c.stt === 'queued' && hasAudio(c) && c.retryAt).map((c) => c.retryAt));
-  if (times.length && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, Math.min(...times) - Date.now()));
+  const wake = nextWake(store.nights, hasAudio);
+  if (wake && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, wake - Date.now()));
 }
 // Back online or back in the app: waiting clips try again now.
 function retryNow() {
