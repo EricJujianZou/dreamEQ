@@ -268,6 +268,8 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 .clip-pad { width: 44px; flex: none; }
 .clip-body { flex: 1; min-width: 0; }
 .clip-time { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; font: 500 13px var(--mono); color: var(--ink-2); }
+.clip-warn { margin: 4px 0 10px; font-size: 15px; line-height: 1.45; color: var(--ink); }
+.btn.sm { min-height: 44px; width: auto; padding: 0 16px; font-size: 15px; }
 .ic.xs { width: 14px; height: 14px; }
 .clip-text { min-height: 0; padding: 10px 12px; font: 400 17px/1.5 var(--serif); }
 .clip .source { margin-top: 6px; }

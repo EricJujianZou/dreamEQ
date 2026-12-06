@@ -761,7 +761,16 @@ try {
   await ctx3.close();
 
   // ---------- Part 4: saved data this version cannot read (F3) ----------
-  const ctx4 = await browser.newContext({ viewport: { width: W, height: 844 } });
+  const ctx4 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  // Phone storage that refuses audio while __blockIdb is on, like a full phone.
+  await ctx4.addInitScript(() => {
+    window.__blockIdb = false;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...a) {
+      if (window.__blockIdb) throw new DOMException('full', 'QuotaExceededError');
+      return put.apply(this, a);
+    };
+  });
   const BROKEN = '{"v":2,"nights":[{"id":"n1","kind":"night","sleptAt":1'; // cut short
   await ctx4.addInitScript((raw) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('dream.v2', raw); sessionStorage.setItem('seeded', '1'); } }, BROKEN);
   const p4 = await ctx4.newPage();
@@ -785,6 +794,37 @@ try {
   assert.equal(kept4.raw, BROKEN, 'the backup holds the exact unread text');
   assert.equal(kept4.now.settings.theme, 'dark', 'the app saves again after the copy is kept');
   step('saved data the app cannot read is kept as a copy before the first save, and the Journal says so in one line (fits at 390px)');
+
+  // ---------- Part 5: the phone storage refuses a clip (F7) ----------
+  await p4.locator('.tab[data-tab="tonight"]').click();
+  await p4.locator('[data-act="pick"][data-id="preset:sea"]').click();
+  await p4.locator('[data-act="start"]').click();
+  await p4.evaluate(() => { window.__blockIdb = true; });
+  await p4.locator('#sleep-view .nv-rec').click();
+  await until(() => p4.locator('#sleep-view .nv-rec.on').count(), 5000, 'recording to start');
+  await sleep(2000);
+  await p4.locator('#sleep-view .nv-rec').click();
+  await until(() => p4.locator('.nv-dots i').count(), 8000, 'the clip dot');
+  assert.match(await p4.locator('#sleep-view .nv-note').innerText(), /not saved on the phone yet/, 'the sleep screen says the clip is not saved');
+  await p4.locator('[data-act="answer"][data-v="yes"]').click();
+  await p4.locator('#dream-list [data-act="open"]').first().click();
+  const row5 = p4.locator('.entry .clip').first();
+  assert.equal(await row5.locator('[data-act="clip-play"]').count(), 1, 'the held clip still plays');
+  assert.match(await row5.locator('.clip-warn').innerText(), /Not saved on this phone yet/);
+  const w5 = await p4.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+  widths.push(['Journal entry, clip not saved', w5]);
+  assert.ok(w5 <= W, 'the unsaved clip row fits at 390px');
+  await row5.locator('[data-act="clip-save"]').click();
+  await until(async () => /Still not saved/.test(await row5.locator('.clip-warn').innerText()), 3000, 'the second refusal line');
+  await p4.evaluate(() => { window.__blockIdb = false; });
+  await row5.locator('[data-act="clip-save"]').click();
+  await until(async () => (await row5.locator('.clip-warn').count()) === 0, 3000, 'the clip to be saved');
+  const saved5 = await idbAll(p4);
+  assert.equal(saved5.length, 1, 'Save again keeps the audio on the phone');
+  assert.ok(saved5[0].size > 800);
+  const c5 = JSON.parse(await p4.evaluate(() => localStorage.getItem('dream.v2'))).nights[0].clips[0];
+  assert.deepEqual([c5.audio, c5.held], [true, false]);
+  step(`when the phone storage refuses a clip, the audio stays in memory and plays, the screen says it is not saved, and Save again keeps it (${saved5[0].size} bytes)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx4.close();
 } catch (err) {

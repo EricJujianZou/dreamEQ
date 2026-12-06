@@ -68,7 +68,7 @@ const ui = {
   draft: { anchor: draft0.anchor || '', detail: draft0.detail || '' },
   rehearsing: false, readingIdx: -1, nightView: null, nightState: '', openId: null, dim: false,
   ai: false, aiKey: false, stt: false, sttKey: false, pic: false, picKey: false, rec: null, recNote: '', detailBusy: false,
-  analyzing: new Set(), uploading: new Set(), picturing: new Set(), picNote: new Map(), playing: null, deferred: false,
+  analyzing: new Set(), uploading: new Set(), picturing: new Set(), picNote: new Map(), playing: null, deferred: false, saveTried: new Set(),
 };
 
 // ---------- server: AI and speech to text, each with a fallback on the phone ----------
@@ -180,6 +180,22 @@ function setThemeColor(c) { document.querySelectorAll('meta[name="theme-color"]'
 // One small player for scene previews and recorded clips.
 const preview = $('#preview-audio');
 const clipUrls = new Map(); // clip id -> object URL, made ahead so a tap can play at once
+// Clips the phone storage refused: id -> the row putClip would have kept.
+const held = new Map();
+const HELD_NOTE = 'This recording is not saved on the phone yet';
+const hasAudio = (c) => Boolean(c.audio || held.has(c.id));
+// Tries again to keep held clips on the phone. Returns how many are still held.
+async function saveHeld(only = null) {
+  for (const [id, row] of [...held]) {
+    if (only && id !== only) continue;
+    try { await putClip(row); } catch { continue; }
+    held.delete(id);
+    for (const n of store.nights) for (const c of n.clips || []) if (c.id === id) { c.audio = true; c.held = false; }
+    save();
+  }
+  if (!held.size && ui.recNote.startsWith(HELD_NOTE)) ui.recNote = '';
+  return held.size;
+}
 function stopPreview() {
   const keep = preview.dataset.keep === '1';
   const u = preview.getAttribute('src') || '';
@@ -733,15 +749,24 @@ async function keepClip(rec, out) {
   const id = uid();
   const at = Date.now();
   let audio = false;
+  let inMemory = false;
   if (out.blob.size) {
-    try { await putClip({ id, blob: out.blob, mime: out.mime, sec: out.sec, at }); audio = true; } catch { /* the text is still kept */ }
+    const row = { id, blob: out.blob, mime: out.mime, sec: out.sec, at };
+    try { await putClip(row); audio = true; }
+    catch {
+      // The phone storage refused the audio (often: out of space). It stays in
+      // memory, plays and uploads from there, and Save again tries once more.
+      held.set(id, row);
+      inMemory = true;
+      ui.recNote = `${HELD_NOTE}. It is kept until you close the app.`;
+    }
   }
-  if (!audio && !out.text) { ui.recNote = 'This phone did not save the recording.'; paintAll(); return; }
+  if (!audio && !inMemory && !out.text) { ui.recNote = 'This phone did not save the recording.'; paintAll(); return; }
   let n = rec.nightId && nightById(rec.nightId);
   if (!n) n = newFreeEntry();
-  n.clips.push({ id, kind: rec.target === 'night' ? 'night' : 'note', at, sec: out.sec, mime: out.mime, audio, text: out.text || '', by: out.text ? 'phone' : '', stt: audio ? 'queued' : 'done', tries: 0 });
+  n.clips.push({ id, kind: rec.target === 'night' ? 'night' : 'note', at, sec: out.sec, mime: out.mime, audio, held: inMemory, text: out.text || '', by: out.text ? 'phone' : '', stt: audio || inMemory ? 'queued' : 'done', tries: 0 });
   save();
-  if (audio) clipUrls.set(id, URL.createObjectURL(out.blob));
+  if (audio || inMemory) clipUrls.set(id, URL.createObjectURL(out.blob));
   track('clip-saved', { kind: rec.target, sec: Math.round(out.sec) });
   paintAll();
   runQueue();
@@ -765,7 +790,7 @@ let queueRunning = false;
 let queueTimer = 0;
 function nextJob() {
   const now = Date.now();
-  for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued' && c.audio && !(c.retryAt > now)) return { n, c };
+  for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued' && hasAudio(c) && !(c.retryAt > now)) return { n, c };
   return null;
 }
 async function runQueue() {
@@ -777,7 +802,7 @@ async function runQueue() {
       ui.uploading.add(c.id);
       paintAll();
       try {
-        const row = await getClip(c.id);
+        const row = held.get(c.id) || (await getClip(c.id));
         if (!row) { c.audio = false; c.stt = 'done'; continue; }
         const out = await transcribeBlob(row.blob, c.mime);
         if (c.by !== 'you') { c.text = String(out.text || '').trim(); c.by = 'eleven'; }
@@ -803,11 +828,12 @@ async function runQueue() {
 }
 function scheduleQueue() {
   clearTimeout(queueTimer);
-  const times = store.nights.flatMap((n) => (n.clips || []).filter((c) => c.stt === 'queued' && c.audio && c.retryAt).map((c) => c.retryAt));
+  const times = store.nights.flatMap((n) => (n.clips || []).filter((c) => c.stt === 'queued' && hasAudio(c) && c.retryAt).map((c) => c.retryAt));
   if (times.length && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, Math.min(...times) - Date.now()));
 }
 // Back online or back in the app: waiting clips try again now.
 function retryNow() {
+  saveHeld();
   for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued') c.retryAt = 0;
   checkServer().then(runQueue);
 }
@@ -1018,13 +1044,16 @@ function clipRow(n, c) {
   const busy = ui.uploading.has(c.id);
   const playing = ui.playing === c.id;
   return `<li class="clip" data-clip="${c.id}">
-    ${c.audio ? `<button class="play" data-act="clip-play" data-id="${c.id}" aria-label="${playing ? 'Stop' : 'Play'}">${icon(playing ? 'stop' : 'play', 'ic sm')}</button>` : '<span class="clip-pad"></span>'}
+    ${hasAudio(c) ? `<button class="play" data-act="clip-play" data-id="${c.id}" aria-label="${playing ? 'Stop' : 'Play'}">${icon(playing ? 'stop' : 'play', 'ic sm')}</button>` : '<span class="clip-pad"></span>'}
     <div class="clip-body">
       <span class="clip-time">${icon(c.kind === 'night' ? 'moon' : 'sun', 'ic xs')}${esc(clock(c.at))}</span>
       ${busy ? '<div class="loading tight"><div class="track-bar"></div><p>Transcribing</p></div>' : ''}
       ${!busy && c.text ? `<textarea class="clip-text" data-night="${n.id}" data-id="${c.id}" rows="${rowsFor(c.text)}" aria-label="Transcript">${esc(c.text)}</textarea>` : ''}
       ${!busy && c.text && c.by === 'phone' ? '<span class="source">Phone transcription</span>' : ''}
       ${c.stt === 'failed' && !busy ? `<button class="link" data-act="clip-retry" data-night="${n.id}" data-id="${c.id}">Transcribe again</button>` : ''}
+      ${held.has(c.id) ? `<p class="clip-warn">${ui.saveTried.has(c.id) ? 'Still not saved. Free some space on the phone, then try again.' : 'Not saved on this phone yet. It is kept until you close the app.'}</p>
+        <button class="btn second sm" data-act="clip-save" data-id="${c.id}">Save again</button>` : ''}
+      ${c.held && !held.has(c.id) && !c.audio ? '<p class="clip-warn">The phone could not save this audio.</p>' : ''}
     </div>
   </li>`;
 }
@@ -1213,6 +1242,7 @@ document.addEventListener('click', (e) => {
     case 'night-rec': if (ui.rec) stopRec(); else startRec('night', id); break;
     case 'night-close': closeNight(); break;
     case 'cue-now': playCueNow(); break;
+    case 'clip-save': saveHeld(id).then(() => { ui.saveTried.add(id); paintAll(); }); break;
     case 'sleep-resume': playNow(); break;
     case 'answer': if (ui.rec && ui.nightView === id) stopRec(); setAnswer(id, b.dataset.v); break;
     case 'note-rec': if (ui.rec) stopRec(); else startRec('note', id || null); break;
