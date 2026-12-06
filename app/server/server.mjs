@@ -11,18 +11,19 @@
 // Env: ANTHROPIC_API_KEY, ELEVENLABS_API_KEY, DREAM_PORT (8806), DREAM_MODEL
 // (claude-opus-5-5), DREAM_STT_MODEL (scribe_v3), DREAM_STT_URL (the
 // ElevenLabs endpoint; tests point it at a mock), DREAM_DAILY_CAP (100),
-// DREAM_DATA (word cache folder), DREAM_STATIC (serve ../web at /dream/ for
+// DREAM_DATA (word cache folder), DREAM_WORD_CACHE (2000 files), DREAM_STATIC (serve ../web at /dream/ for
 // local tests; nginx serves the files in production). DREAM_REQUIRE_PASS=1
 // (default off) makes every keyed call ask for DREAM_PASSCODE in the header
 // x-dream-pass.
 // Voice settings are in voice.mjs.
 import http from 'node:http';
-import { readFile, writeFile, mkdir } from 'node:fs/promises';
-import { timingSafeEqual, createHash } from 'node:crypto';
+import { readFile, writeFile, mkdir, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import Anthropic from '@anthropic-ai/sdk';
 import { speak, cleanWord, SPEAKER } from './voice.mjs';
+import { windowLimit, dayLimit, readBody, readJson, passMatches, staticFile, WEB_HEADERS } from './parts.mjs';
 
 const WORDS = path.join(process.env.DREAM_DATA || path.join(os.homedir(), 'data/dream'), 'words');
 const PORT = Number(process.env.DREAM_PORT || 8806);
@@ -101,40 +102,42 @@ async function ask(system, user, schema, maxTokens) {
 // Limits for keyed calls: per address per hour, and one cap per day (UTC) for
 // all callers. A refused call does not count. Counters live in memory.
 const HOUR = 3_600_000;
-const perIp = new Map(); // address -> times of keyed calls in the last hour
-const picIp = new Map(); // address -> times of pictures in the last hour
-let day = '';
-let dayCount = 0;
-function capped() {
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== day) { day = today; dayCount = 0; }
-  return dayCount >= DAILY_CAP;
-}
-const recent = (map, ip, now) => (map.get(ip) || []).filter((t) => now - t < HOUR);
-function prune(map, now) {
-  if (map.size < 5000) return;
-  for (const [ip, times] of map) if (!times.some((t) => now - t < HOUR)) map.delete(ip);
-}
+const perIp = windowLimit(HOUR, IP_HOUR);
+const picIp = windowLimit(HOUR, PIC_HOUR);
+const keyedDay = dayLimit(DAILY_CAP);
+const capped = () => keyedDay.full();
 // Returns null when the call may go on, or the refusal to send.
 function limit(ip, isPicture) {
   if (capped()) return [503, { error: 'daily_cap', message: `The demo has used its ${DAILY_CAP} calls for today. Try again tomorrow.` }];
-  const now = Date.now();
-  const calls = recent(perIp, ip, now);
-  if (calls.length >= IP_HOUR) return [429, { error: 'slow down', message: `Too many requests from this address: ${IP_HOUR} an hour. Try again later.` }];
-  const pics = isPicture ? recent(picIp, ip, now) : null;
-  if (pics && pics.length >= PIC_HOUR) return [429, { error: 'slow down', message: `Too many pictures from this address: ${PIC_HOUR} an hour. Try again later.` }];
-  prune(perIp, now);
-  perIp.set(ip, [...calls, now]);
-  if (pics) { prune(picIp, now); picIp.set(ip, [...pics, now]); }
-  dayCount++;
+  if (perIp.full(ip)) return [429, { error: 'slow down', message: `Too many requests from this address: ${IP_HOUR} an hour. Try again later.` }];
+  if (isPicture && picIp.full(ip)) return [429, { error: 'slow down', message: `Too many pictures from this address: ${PIC_HOUR} an hour. Try again later.` }];
+  perIp.add(ip);
+  if (isPicture) picIp.add(ip);
+  keyedDay.add();
   return null;
 }
+
+// With DREAM_REQUIRE_PASS=1: 10 wrong passcodes from one address in an hour
+// stop all passcode checks from that address for the rest of the hour, on the
+// keyed routes and on health. So the health route cannot be used to guess.
+const passFails = windowLimit(HOUR, 10);
+function passGate(req, ip) {
+  if (!REQUIRE_PASS) return 'ok';
+  if (passFails.full(ip)) return 'locked';
+  const given = req.headers['x-dream-pass'];
+  if (passMatches(given, PASS)) return 'ok';
+  if (given) passFails.add(ip);
+  return 'wrong';
+}
+
 // Runs the checks every keyed route shares. Returns true when it answered.
 function refuse(req, res, ip, hasKey, isPicture) {
   let no = null;
+  const gate = req.method === 'POST' && hasKey && OPEN ? passGate(req, ip) : 'ok';
   if (req.method !== 'POST') no = [405, { error: 'post only' }];
   else if (!hasKey || !OPEN) no = [503, { error: 'no_key' }];
-  else if (REQUIRE_PASS && !passOk(req.headers['x-dream-pass'])) no = [401, { error: 'passcode' }];
+  else if (gate === 'locked') no = [429, { error: 'slow down', message: 'Too many wrong passcodes from this address. Try again later.' }];
+  else if (gate === 'wrong') no = [401, { error: 'passcode' }];
   else no = limit(ip, isPicture);
   if (no) send(res, no[0], no[1]);
   return Boolean(no);
@@ -142,63 +145,29 @@ function refuse(req, res, ip, hasKey, isPicture) {
 
 // The spoken word costs no key, so it needs no passcode, but it runs a local
 // process: 12 new words per address per minute, 500 per day for all callers.
-const wordIp = new Map();
-let wordDay = '';
-let wordCount = 0;
+// The cache folder keeps at most DREAM_WORD_CACHE files (2000 by default);
+// past that, a new word is spoken and sent but not kept.
+const wordIp = windowLimit(60_000, 12);
+const wordDay = dayLimit(500);
 function wordAllowed(ip) {
-  const now = Date.now();
-  const today = new Date().toISOString().slice(0, 10);
-  if (today !== wordDay) { wordDay = today; wordCount = 0; wordIp.clear(); }
-  if (wordCount >= 500) return false;
-  const recent = (wordIp.get(ip) || []).filter((t) => now - t < 60_000);
-  if (recent.length >= 12) return false;
-  recent.push(now);
-  wordIp.set(ip, recent);
-  wordCount++;
+  if (wordDay.full() || wordIp.full(ip)) return false;
+  wordIp.add(ip);
+  wordDay.add();
   return true;
 }
-
-function passOk(given) {
-  if (!PASS) return false; // fail closed
-  const a = Buffer.from(String(given || ''));
-  const b = Buffer.from(PASS);
-  return a.length === b.length && timingSafeEqual(a, b);
+const WORD_CACHE = Number(process.env.DREAM_WORD_CACHE || 2000);
+let wordFiles = null; // files in the cache folder, counted once at the first new word
+async function keepWord(file, wav) {
+  if (wordFiles === null) wordFiles = (await readdir(WORDS).catch(() => [])).filter((f) => f.endsWith('.wav')).length;
+  if (wordFiles >= WORD_CACHE) return;
+  await mkdir(WORDS, { recursive: true });
+  await writeFile(file, wav);
+  wordFiles++;
 }
 
 function send(res, status, body) {
-  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
   res.end(JSON.stringify(body));
-}
-
-function readBody(req, limit = 24_000) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > limit) { reject(Object.assign(new Error('too big'), { status: 413 })); req.destroy(); return; }
-      chunks.push(c);
-    });
-    req.on('end', () => {
-      try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')); }
-      catch { reject(Object.assign(new Error('bad json'), { status: 400 })); }
-    });
-    req.on('error', reject);
-  });
-}
-
-function readRaw(req, limit) {
-  return new Promise((resolve, reject) => {
-    let size = 0;
-    const chunks = [];
-    req.on('data', (c) => {
-      size += c.length;
-      if (size > limit) { reject(Object.assign(new Error('too big'), { status: 413 })); req.destroy(); return; }
-      chunks.push(c);
-    });
-    req.on('end', () => resolve(Buffer.concat(chunks)));
-    req.on('error', reject);
-  });
 }
 
 // One recorded clip to text with ElevenLabs. The key stays on this server.
@@ -211,9 +180,9 @@ async function transcribe(audio, contentType) {
   form.append('file', new Blob([audio], { type }), `clip.${ext}`);
   const r = await fetch(STT_URL, { method: 'POST', headers: { 'xi-api-key': ELEVEN }, body: form, signal: AbortSignal.timeout(90_000) });
   if (!r.ok) {
-    const detail = (await r.text().catch(() => '')).slice(0, 200);
+    await r.body?.cancel().catch(() => {});
     const status = r.status === 401 || r.status === 403 ? 503 : r.status === 429 ? 429 : r.status === 400 || r.status === 422 ? 422 : 502;
-    throw Object.assign(new Error(`stt ${r.status} ${detail}`), { status });
+    throw Object.assign(new Error('stt failed'), { status, upstream: r.status });
   }
   const out = await r.json();
   return { text: String(out.text || '').trim().slice(0, 8000), language: out.language_code || null, source: 'elevenlabs' };
@@ -240,9 +209,9 @@ async function picture(text) {
     signal: AbortSignal.timeout(85_000), // nginx gives up at 90 seconds
   });
   if (!r.ok) {
-    const detail = (await r.text().catch(() => '')).slice(0, 200);
+    await r.body?.cancel().catch(() => {});
     const status = r.status === 401 || r.status === 403 ? 503 : r.status === 429 ? 429 : r.status === 400 ? 422 : 502;
-    throw Object.assign(new Error(`image ${r.status} ${detail}`), { status });
+    throw Object.assign(new Error('image failed'), { status, upstream: r.status });
   }
   const out = await r.json();
   const jpeg = Buffer.from(String(out.data?.[0]?.b64_json || ''), 'base64');
@@ -287,7 +256,7 @@ const routes = {
   },
 };
 
-const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.webmanifest': 'application/manifest+json' };
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.webmanifest': 'application/manifest+json', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8' };
 
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
@@ -296,11 +265,11 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname === '/dream/api/health') {
       // A feature is usable when its key is set and today's cap is not reached.
       const open = OPEN && !capped();
-      return send(res, 200, { ai: Boolean(client) && open, stt: Boolean(ELEVEN) && open, pic: Boolean(OPENAI) && open, model: client ? MODEL : null, pass: !REQUIRE_PASS || passOk(req.headers['x-dream-pass']), capped: capped() });
+      return send(res, 200, { ai: Boolean(client) && open, stt: Boolean(ELEVEN) && open, pic: Boolean(OPENAI) && open, model: client ? MODEL : null, pass: passGate(req, ip) === 'ok', capped: capped() });
     }
     if (url.pathname === '/dream/api/picture') {
       if (refuse(req, res, ip, Boolean(OPENAI), true)) return;
-      const text = clean((await readBody(req)).text, 3000);
+      const text = clean((await readJson(req)).text, 3000);
       if (!text) return send(res, 400, { error: 'empty' });
       const jpeg = await picture(text);
       res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store' });
@@ -308,7 +277,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/dream/api/transcribe') {
       if (refuse(req, res, ip, Boolean(ELEVEN), false)) return;
-      const audio = await readRaw(req, CLIP_LIMIT);
+      const audio = await readBody(req, CLIP_LIMIT);
       if (audio.length < 800) return send(res, 400, { error: 'empty' });
       return send(res, 200, await transcribe(audio, req.headers['content-type']));
     }
@@ -320,8 +289,7 @@ const server = http.createServer(async (req, res) => {
       if (!wav) {
         if (!wordAllowed(ip)) return send(res, 429, { error: 'slow down' });
         wav = await speak(text);
-        await mkdir(WORDS, { recursive: true });
-        await writeFile(file, wav);
+        await keepWord(file, wav);
       }
       res.writeHead(200, { 'content-type': 'audio/wav', 'cache-control': 'public, max-age=31536000, immutable' });
       return res.end(wav);
@@ -329,15 +297,15 @@ const server = http.createServer(async (req, res) => {
     const m = url.pathname.match(/^\/dream\/api\/(scene|analyze)$/);
     if (m) {
       if (refuse(req, res, ip, Boolean(client), false)) return;
-      const body = await readBody(req);
+      const body = await readJson(req);
       return send(res, 200, await routes[m[1]](body));
     }
     if (STATIC && url.pathname.startsWith('/dream/')) {
       const rel = url.pathname.slice('/dream/'.length) || 'index.html';
-      const file = path.join(STATIC, path.normalize(rel).replace(/^(\.\.[/\\])+/, ''));
-      if (!file.startsWith(path.resolve(STATIC))) return send(res, 403, { error: 'no' });
+      const file = staticFile(STATIC, rel);
+      if (!file) return send(res, 403, { error: 'no' });
       const data = await readFile(file);
-      res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.writeHead(200, { ...WEB_HEADERS, 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'cache-control': 'no-store' });
       return res.end(data);
     }
     send(res, 404, { error: 'not found' });
@@ -349,7 +317,9 @@ const server = http.createServer(async (req, res) => {
     else if (err instanceof Anthropic.APIError) status = 502;
     else if (err instanceof SyntaxError) status = 502;
     else if (err.name === 'TimeoutError') status = 504;
-    console.error(new Date().toISOString(), url.pathname, status, err.message);
+    // Only our own status and the provider's status number: a provider's error
+    // text can hold anything, so it stays out of the journal.
+    console.error(new Date().toISOString(), url.pathname, status, err.upstream ? `upstream ${err.upstream}` : err.name);
     send(res, status, { error: status === 503 ? 'no_key' : 'failed' });
   }
 });

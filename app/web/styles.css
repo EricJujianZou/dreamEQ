@@ -1,3 +1,11 @@
+/* Fonts are served from this folder (OFL, licences in fonts/), so the first
+   paint waits for no other site. Latin only; other scripts use the fallbacks. */
+@font-face { font-family: 'Newsreader'; font-style: normal; font-weight: 400 500; font-display: swap; src: url(fonts/newsreader.woff2) format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Newsreader'; font-style: italic; font-weight: 400; font-display: swap; src: url(fonts/newsreader-italic.woff2) format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'Public Sans'; font-style: normal; font-weight: 400 600; font-display: swap; src: url(fonts/publicsans.woff2) format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url(fonts/plexmono-400.woff2) format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap; src: url(fonts/plexmono-500.woff2) format('woff2'); unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+
 :root {
   --ground: #f6f6f4;
   --panel: #ededea;
@@ -124,11 +132,15 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 .field .mic.on { background: var(--accent); color: #fff; }
 
 .stack > * + * { margin-top: 16px; }
+.pass-box { padding: 14px 0; }
+.btn.again { margin-top: 16px; }
+.sprite { position: absolute; }
 .gap-lg { margin-top: 28px !important; }
 
 .label { font-size: 13px; font-weight: 600; color: var(--ink-2); margin: 0 0 8px; }
 .muted { color: var(--ink-2); font-size: 15px; }
 .note { color: var(--ink-3); font-size: 13px; }
+.store-note { margin: 0 0 20px; padding: 12px 14px; border-left: 2px solid var(--ink-2); color: var(--ink); font-size: 15px; line-height: 1.45; }
 
 /* Loading */
 .loading { padding: 28px 0 8px; }
@@ -267,6 +279,8 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
 .clip-pad { width: 44px; flex: none; }
 .clip-body { flex: 1; min-width: 0; }
 .clip-time { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; font: 500 13px var(--mono); color: var(--ink-2); }
+.clip-warn { margin: 4px 0 10px; font-size: 15px; line-height: 1.45; color: var(--ink); }
+.btn.sm { min-height: 44px; width: auto; padding: 0 16px; font-size: 15px; }
 .ic.xs { width: 14px; height: 14px; }
 .clip-text { min-height: 0; padding: 10px 12px; font: 400 17px/1.5 var(--serif); }
 .clip .source { margin-top: 6px; }
@@ -304,7 +318,8 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
   background: var(--ground); border-top: 1px solid var(--line);
 }
 .dock .btn { min-height: 54px; padding: 0 12px; }
-body.has-dock main { padding-bottom: calc(var(--tabs) + 110px + env(safe-area-inset-bottom)); }
+.dock-note { grid-column: 1 / -1; margin: -2px 0 0; font-size: 13px; line-height: 1.35; color: var(--ink-2); text-align: center; }
+body.has-dock main { padding-bottom: calc(var(--tabs) + 134px + env(safe-area-inset-bottom)); }
 
 /* Journal */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }

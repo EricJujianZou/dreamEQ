@@ -6,11 +6,11 @@ import { localScene, localAnalysis, sentences, inline, anchorLine } from './loca
 import { PRESETS } from './presets.js';
 import { putClip, getClip } from './clips.js';
 import { startRecorder, canRecord, canDictate } from './recorder.js';
+import { KEY, openStore } from './store.js';
+import { lastNight as lastOf, openNightOf, closeKind, trackPos } from './night.js';
+import { nextJob as nextOf, markFailed, nextWake } from './queue.js';
 
-const KEY = 'dream.v2';
 const DRAFT = 'dream.draft.v2';
-const MIN = 60 * 1000;
-const HOUR = 60 * MIN;
 const TITLES = { tonight: 'Tonight', journal: 'Journal' };
 const ANSWERS = [['yes', 'Yes'], ['partly', 'Partly'], ['no', 'No']];
 const NONE = 'none';
@@ -29,18 +29,16 @@ const rowsFor = (text) => Math.min(12, Math.max(2, Math.ceil(String(text).length
 const autosize = (t) => { t.style.height = 'auto'; t.style.height = `${t.scrollHeight + 2}px`; };
 
 // ---------- storage: everything lives on the phone ----------
-function load() {
-  try {
-    const s = JSON.parse(localStorage.getItem(KEY));
-    if (s && s.v === 2) return s;
-  } catch { /* start fresh */ }
-  return { v: 2, settings: { theme: 'light', demo: false, delayMin: 15, pass: '' }, selected: null, scenes: [], nights: [] };
-}
-const store = load();
+// openStore keeps a copy of any saved text this version cannot read in full
+// before the first save, and moves the first version's store to this shape.
+const opened = openStore(localStorage);
+const store = opened.store;
 function save() {
+  if (!opened.canSave) return false; // the unread data has no copy yet, so it is not overwritten
   try { localStorage.setItem(KEY, JSON.stringify(store)); return true; }
   catch { alert('This phone is out of space, so the last change was not saved.'); return false; }
 }
+if (opened.from === 'v1') save();
 function loadDraft() { try { return JSON.parse(localStorage.getItem(DRAFT)) || {}; } catch { return {}; } }
 function saveDraft() {
   try { localStorage.setItem(DRAFT, JSON.stringify({ anchor: ui.draft.anchor, detail: ui.draft.detail })); } catch { /* keep going */ }
@@ -49,14 +47,13 @@ function saveDraft() {
 const sceneById = (id) => PRESETS.find((p) => p.id === id) || store.scenes.find((s) => s.id === id) || null;
 const nightById = (id) => store.nights.find((n) => n.id === id) || null;
 const selectedScene = () => sceneById(store.selected);
-const lastNight = () => store.nights.find((n) => n.sleptAt) || null;
+const lastNight = () => lastOf(store.nights);
 const when = (n) => n.sleptAt || n.createdAt;
 const nightText = (n) => [...(n.clips || []).map((c) => c.text), n.typed].map((s) => String(s || '').trim()).filter(Boolean).join('\n');
 const hasContent = (n) => Boolean(n.answer || nightText(n) || (n.clips || []).length);
 
-// A night stays open from Start sleep until one answer is tapped, whether that
-// is at 3 am or at 8 am. A night nobody answers closes by itself after 20 hours.
-function currentNight() { const n = lastNight(); return n && !n.answer && !n.closedAt && Date.now() - n.sleptAt < 20 * HOUR ? n : null; }
+// The open night (see night.js): open until one answer, or 20 hours.
+const currentNight = () => openNightOf(store.nights, Date.now());
 function newFreeEntry() {
   const id = uid();
   const n = { id, kind: 'free', createdAt: Date.now(), sleptAt: null, sceneId: null, anchor: '', scene: '', seed: hashString(id), answer: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null };
@@ -70,7 +67,7 @@ const ui = {
   draft: { anchor: draft0.anchor || '', detail: draft0.detail || '' },
   rehearsing: false, readingIdx: -1, nightView: null, nightState: '', openId: null, dim: false,
   ai: false, aiKey: false, stt: false, sttKey: false, pic: false, picKey: false, rec: null, recNote: '', detailBusy: false,
-  analyzing: new Set(), uploading: new Set(), picturing: new Set(), picNote: new Map(), playing: null, deferred: false,
+  analyzing: new Set(), uploading: new Set(), picturing: new Set(), picNote: new Map(), playing: null, deferred: false, saveTried: new Set(),
 };
 
 // ---------- server: AI and speech to text, each with a fallback on the phone ----------
@@ -153,6 +150,7 @@ function loadWord(sc) {
       const w = prepareWord(samples, rate);
       if (!w) throw new Error('silent');
       words.set(sc.id, w);
+      if (store.selected === sc.id) schedulePrebuild();
       return w;
     } catch {
       words.delete(sc.id);
@@ -181,6 +179,22 @@ function setThemeColor(c) { document.querySelectorAll('meta[name="theme-color"]'
 // One small player for scene previews and recorded clips.
 const preview = $('#preview-audio');
 const clipUrls = new Map(); // clip id -> object URL, made ahead so a tap can play at once
+// Clips the phone storage refused: id -> the row putClip would have kept.
+const held = new Map();
+const HELD_NOTE = 'This recording is not saved on the phone yet';
+const hasAudio = (c) => Boolean(c.audio || held.has(c.id));
+// Tries again to keep held clips on the phone. Returns how many are still held.
+async function saveHeld(only = null) {
+  for (const [id, row] of [...held]) {
+    if (only && id !== only) continue;
+    try { await putClip(row); } catch { continue; }
+    held.delete(id);
+    for (const n of store.nights) for (const c of n.clips || []) if (c.id === id) { c.audio = true; c.held = false; }
+    save();
+  }
+  if (!held.size && ui.recNote.startsWith(HELD_NOTE)) ui.recNote = '';
+  return held.size;
+}
 function stopPreview() {
   const keep = preview.dataset.keep === '1';
   const u = preview.getAttribute('src') || '';
@@ -388,18 +402,80 @@ function stopRehearsal() {
 // nothing depends on timers while the phone is locked.
 const sleepAudio = $('#sleep-audio');
 let sleep = null;
+// Pauses the app makes itself when it stops a track. Their pause events come
+// later, so the listener skips that many and a new night never shows a false
+// "Paused".
+let ownPauses = 0;
+
+// The WAV for the picked scene is built after the pick, so the Start tap only
+// plays it. A track with other settings is built in the tap as before.
+let built = null; // { key, t, url }
+const trackKey = (seed, demo, delayMin, word) => `${seed}|${demo ? 1 : 0}|${demo ? 0 : delayMin}|${word ? word.length : 0}`;
+function takeTrack(seed, demo, delayMin, word) {
+  const key = trackKey(seed, demo, delayMin, word);
+  if (built && built.key === key) { const b = built; built = null; return b; }
+  const t = sleepTrack(seed, { demo, delayMin, word });
+  return { key, t, url: wavUrl(t) };
+}
+let prebuildTimer = 0;
+function schedulePrebuild() {
+  clearTimeout(prebuildTimer);
+  prebuildTimer = setTimeout(() => {
+    const sc = selectedScene();
+    if (!sc || sleep || ui.nightView) return;
+    const s = store.settings;
+    const key = trackKey(sc.seed, s.demo, s.delayMin, wordFor(sc));
+    if (built?.key === key) return;
+    if (built) URL.revokeObjectURL(built.url);
+    built = null;
+    built = takeTrack(sc.seed, Boolean(s.demo), s.delayMin, wordFor(sc));
+  }, 400);
+}
+
 // The track is rebuilt from the night's own seed and settings, so a reload or
-// "Play cue now" gets the same file with the same cue times.
-function loadTrack(n) {
-  stopSleep();
+// "Play cue now" gets the same file with the same cue times. A night that had
+// the spoken word waits for it (loadWord), so the rebuilt cues do not move.
+async function trackWord(n) {
   const sc = sceneById(n.sceneId);
-  const word = n.word && sc ? wordFor(sc) : null;
-  const t = sleepTrack(n.seed, { demo: n.demo, delayMin: n.delayMin, word });
+  if (!n.word || !sc) return null;
+  return wordFor(sc) || (await loadWord(sc)) || null;
+}
+function loadTrack(n, word = null) {
+  stopSleep();
+  const b = takeTrack(n.seed, n.demo, n.delayMin, word);
   playbackSession();
-  sleepAudio.src = wavUrl(t);
-  sleep = { nightId: n.id, starts: t.starts, duration: t.durationSec, demo: n.demo, done: false, paused: false, stopping: false, hold: null, tap: false };
+  sleepAudio.src = b.url;
+  sleep = { nightId: n.id, starts: b.t.starts, duration: b.t.durationSec, demo: n.demo, done: false, paused: false, stopping: false, hold: null, tap: false };
   if ('mediaSession' in navigator && window.MediaMetadata) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: n.anchor, artist: 'Dream', artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] });
+  }
+}
+// The night clock: t0 is the time at which the track was at 0 s. It is set at
+// Start sleep and moved only by "Play cue now". Every resume and every reopen
+// puts the track at (now - t0), so cue times still come from the track.
+function setSeek(at) {
+  const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
+  if (sleepAudio.readyState >= 1) seek();
+  else sleepAudio.addEventListener('loadedmetadata', seek, { once: true });
+}
+// Back in the app during a night with no track (a reload, or iOS closed the
+// tab): rebuild it and put it where it would be now. With no tap iOS can
+// refuse the play; the screen then says "Tap to resume cues".
+let rejoining = null;
+async function rejoinNight(n) {
+  if (n.kind !== 'night' || (sleep && sleep.nightId === n.id) || rejoining === n.id) return;
+  rejoining = n.id;
+  try {
+    const word = await trackWord(n);
+    if (currentNight() !== n || ui.nightView !== n.id || (sleep && sleep.nightId === n.id)) return;
+    loadTrack(n, word);
+    const pos = trackPos(n, Date.now());
+    if (pos >= sleep.duration) { sleep.done = true; renderTrack(); return; }
+    sleep.hold = { pos, at: Date.now() };
+    resumeSleep();
+    renderTrack();
+  } finally {
+    rejoining = null;
   }
 }
 function startSleep() {
@@ -409,12 +485,13 @@ function startSleep() {
   stopRehearsal();
   stopPreview();
   const now = Date.now();
+  const word = wordFor(sc);
   const n = {
-    id: uid(), kind: 'night', createdAt: now, sleptAt: now, demo: Boolean(store.settings.demo), delayMin: store.settings.delayMin,
-    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(wordFor(sc)),
+    id: uid(), kind: 'night', createdAt: now, sleptAt: now, t0: now, demo: Boolean(store.settings.demo), delayMin: store.settings.delayMin,
+    sceneId: sc.id, anchor: sc.anchor, scene: sc.scene, seed: sc.seed, word: Boolean(word),
     answer: null, answeredAt: null, closedAt: null, clips: [], typed: '', tags: null, evidence: '', title: '', analysis: null,
   };
-  loadTrack(n);
+  loadTrack(n, word);
   const playing = sleepAudio.play();
   store.nights.unshift(n);
   const own = store.scenes.find((s) => s.id === sc.id);
@@ -427,20 +504,29 @@ function startSleep() {
 function stopSleep() {
   if (!sleep) return;
   sleep.stopping = true;
+  if (!sleepAudio.paused) ownPauses++;
   freeAudio(sleepAudio);
   sleep = null;
 }
-// Skips the wait: moves the same track to its first cue. No timers.
-function playCueNow() {
+// Skips the wait: moves the same track to its first cue and the night clock
+// with it. No timers.
+async function playCueNow() {
   const n = currentNight();
   if (!n || ui.nightView !== n.id) return;
-  if (!sleep || sleep.nightId !== n.id) loadTrack(n);
+  if (!sleep || sleep.nightId !== n.id) {
+    const sc = sceneById(n.sceneId);
+    const word = n.word && sc ? wordFor(sc) || (await trackWord(n)) : null;
+    if (currentNight() !== n || ui.nightView !== n.id) return;
+    loadTrack(n, word);
+  }
   const at = Math.max(0, sleep.starts[0] - 0.2);
   sleep.done = false;
   sleep.paused = false;
-  const seek = () => { try { sleepAudio.currentTime = at; } catch { /* it plays on from where it is */ } };
-  if (sleepAudio.readyState >= 1) seek();
-  else sleepAudio.addEventListener('loadedmetadata', seek, { once: true });
+  sleep.hold = null;
+  sleep.tap = false;
+  n.t0 = Date.now() - at * 1000;
+  save();
+  setSeek(at);
   if (sleepAudio.paused) sleepAudio.play().catch(() => { if (sleep) { sleep.paused = true; tickNight(); } });
   track('cue-now', { demo: n.demo });
   renderTrack();
@@ -452,7 +538,28 @@ sleepAudio.addEventListener('ended', () => {
   track('sleep-done', { demo: sleep.demo });
   tickNight();
 });
-sleepAudio.addEventListener('pause', () => { if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); } });
+sleepAudio.addEventListener('pause', () => {
+  if (ownPauses) { ownPauses--; return; }
+  if (sleep && !sleep.done && !sleep.stopping && !sleepAudio.ended && !sleep.paused) { sleep.paused = true; tickNight(); }
+});
+// A tap on play, on the screen or the lock screen: the track goes to where the
+// night clock says, so a pause does not move the later cues.
+function playNow() {
+  if (!sleep || ui.rec) return;
+  const n = nightById(sleep.nightId);
+  if (!sleep.hold && sleepAudio.paused && n) sleep.hold = { pos: trackPos(n, Date.now()), at: Date.now() };
+  if (sleep.hold) resumeSleep();
+  else sleepAudio.play().catch(() => {});
+}
+// Lock-screen controls: a stray touch on the scrubber or the skip buttons
+// does not move the cues.
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch { /* not supported here */ } };
+  set('play', playNow);
+  set('pause', () => sleepAudio.pause());
+  ['seekto', 'seekforward', 'seekbackward', 'previoustrack', 'nexttrack'].forEach((a) => set(a, () => {}));
+}
 sleepAudio.addEventListener('play', () => {
   if (!sleep) return;
   // The event can arrive after that play was already cut short, so it only
@@ -479,7 +586,7 @@ function resumeSleep() {
   if (!sleepAudio.paused) { s.hold = null; return; } // it played on through the recording
   const at = s.hold.pos + (Date.now() - s.hold.at) / 1000;
   if (at >= s.duration) { s.hold = null; s.tap = false; s.done = true; tickNight(); return; }
-  try { sleepAudio.currentTime = at; } catch { /* it plays on from where it stopped */ }
+  setSeek(at); // a track rebuilt on reopen has no length yet, so this can wait for it
   sleepAudio.play().then(
     () => { if (sleep === s) { s.hold = null; s.tap = false; tickNight(); } },
     // Refused, or cut short by a pause before it played. Only a hold that is
@@ -511,7 +618,7 @@ function closeNight() {
   closeNightView();
   if (n && !n.answer) {
     // Closed within 3 minutes with nothing recorded: a mistap, so it is not kept.
-    if (!recording && !n.clips.length && Date.now() - n.sleptAt < 3 * MIN) store.nights = store.nights.filter((x) => x !== n);
+    if (closeKind(n, Date.now(), recording) === 'drop') store.nights = store.nights.filter((x) => x !== n);
     else n.closedAt = Date.now();
     save();
   }
@@ -587,7 +694,9 @@ async function startRec(target, nightId = null) {
   try {
     rec.handle = await startRecorder({
       maxSec: MAX_CLIP,
-      dictate: !ui.stt && canDictate,
+      // Night clips are audio only: the phone's speech recognition can ask for
+      // permission or play a start tone, and nothing may wake the user.
+      dictate: target !== 'night' && !ui.stt && canDictate,
       onText: (t) => { if (target === 'detail') { const el = $('#b-detail'); if (el) el.value = `${rec.base} ${t}`.trim(); } },
       onLimit: () => { if (ui.rec === rec) stopRec(); },
     });
@@ -625,7 +734,9 @@ function stopRec() {
   paintAll();
   // Once more after the microphone is fully released, in case iOS paused the
   // track again while it closed. Nothing happens when the track is playing.
-  pending.then((out) => {
+  // A short wait lets that pause land first.
+  pending.then(async (out) => {
+    await new Promise((r) => setTimeout(r, 600));
     if (hold && sleep === s && !s.hold && !s.done && sleepAudio.paused) s.hold = hold;
     resumeSleep();
     return keepClip(rec, out);
@@ -636,15 +747,24 @@ async function keepClip(rec, out) {
   const id = uid();
   const at = Date.now();
   let audio = false;
+  let inMemory = false;
   if (out.blob.size) {
-    try { await putClip({ id, blob: out.blob, mime: out.mime, sec: out.sec, at }); audio = true; } catch { /* the text is still kept */ }
+    const row = { id, blob: out.blob, mime: out.mime, sec: out.sec, at };
+    try { await putClip(row); audio = true; }
+    catch {
+      // The phone storage refused the audio (often: out of space). It stays in
+      // memory, plays and uploads from there, and Save again tries once more.
+      held.set(id, row);
+      inMemory = true;
+      ui.recNote = `${HELD_NOTE}. It is kept until you close the app.`;
+    }
   }
-  if (!audio && !out.text) { ui.recNote = 'This phone did not save the recording.'; paintAll(); return; }
+  if (!audio && !inMemory && !out.text) { ui.recNote = 'This phone did not save the recording.'; paintAll(); return; }
   let n = rec.nightId && nightById(rec.nightId);
   if (!n) n = newFreeEntry();
-  n.clips.push({ id, kind: rec.target === 'night' ? 'night' : 'note', at, sec: out.sec, mime: out.mime, audio, text: out.text || '', by: out.text ? 'phone' : '', stt: audio ? 'queued' : 'done', tries: 0 });
+  n.clips.push({ id, kind: rec.target === 'night' ? 'night' : 'note', at, sec: out.sec, mime: out.mime, audio, held: inMemory, text: out.text || '', by: out.text ? 'phone' : '', stt: audio || inMemory ? 'queued' : 'done', tries: 0 });
   save();
-  if (audio) clipUrls.set(id, URL.createObjectURL(out.blob));
+  if (audio || inMemory) clipUrls.set(id, URL.createObjectURL(out.blob));
   track('clip-saved', { kind: rec.target, sec: Math.round(out.sec) });
   paintAll();
   runQueue();
@@ -666,11 +786,7 @@ async function keepDetail(out) {
 // later when an upload fails. The screen never waits for it.
 let queueRunning = false;
 let queueTimer = 0;
-function nextJob() {
-  const now = Date.now();
-  for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued' && c.audio && !(c.retryAt > now)) return { n, c };
-  return null;
-}
+const nextJob = () => nextOf(store.nights, Date.now(), hasAudio);
 async function runQueue() {
   if (queueRunning || !ui.stt) return;
   queueRunning = true;
@@ -680,16 +796,14 @@ async function runQueue() {
       ui.uploading.add(c.id);
       paintAll();
       try {
-        const row = await getClip(c.id);
+        const row = held.get(c.id) || (await getClip(c.id));
         if (!row) { c.audio = false; c.stt = 'done'; continue; }
         const out = await transcribeBlob(row.blob, c.mime);
         if (c.by !== 'you') { c.text = String(out.text || '').trim(); c.by = 'eleven'; }
         c.stt = 'done';
         track('transcribed', { by: 'elevenlabs' });
       } catch (err) {
-        c.tries = (c.tries || 0) + 1;
-        c.retryAt = Date.now() + Math.min(10 * MIN, 15000 * 2 ** c.tries);
-        if (c.tries >= 6) c.stt = 'failed';
+        markFailed(c, Date.now());
         if (err.status === 401 || err.status === 503) ui.stt = false;
       } finally {
         ui.uploading.delete(c.id);
@@ -706,11 +820,12 @@ async function runQueue() {
 }
 function scheduleQueue() {
   clearTimeout(queueTimer);
-  const times = store.nights.flatMap((n) => (n.clips || []).filter((c) => c.stt === 'queued' && c.audio && c.retryAt).map((c) => c.retryAt));
-  if (times.length && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, Math.min(...times) - Date.now()));
+  const wake = nextWake(store.nights, hasAudio);
+  if (wake && ui.stt) queueTimer = setTimeout(runQueue, Math.max(1000, wake - Date.now()));
 }
 // Back online or back in the app: waiting clips try again now.
 function retryNow() {
+  saveHeld();
   for (const n of store.nights) for (const c of n.clips || []) if (c.stt === 'queued') c.retryAt = 0;
   checkServer().then(runQueue);
 }
@@ -857,10 +972,20 @@ function renderDock() {
   const d = $('#dock');
   const show = ui.tab === 'tonight' && !ui.building && !ui.writing && Boolean(selectedScene());
   d.hidden = !show;
+  if (show) schedulePrebuild();
   document.body.classList.toggle('has-dock', show);
   if (!show) { d.innerHTML = ''; return; }
   d.innerHTML = `<button class="btn second" data-act="rehearse">${icon(ui.rehearsing ? 'stop' : 'play', 'ic sm')}<span>${ui.rehearsing ? 'Stop' : 'Rehearse'}</span></button>
-    <button class="btn primary" data-act="start">${icon('moon', 'ic sm')} Start sleep</button>`;
+    <button class="btn primary" data-act="start">${icon('moon', 'ic sm')} Start sleep</button>
+    ${sendsNote() ? `<p class="dock-note">${sendsNote()}</p>` : ''}`;
+}
+// What leaves the phone tonight, next to Start (the full text is in Settings).
+// Nothing leaves it when neither service is on, so then there is no line.
+function sendsNote() {
+  if (ui.stt && ui.ai) return 'Recordings go to ElevenLabs, words to Claude.';
+  if (ui.stt) return 'Recordings go to ElevenLabs for text.';
+  if (ui.ai) return 'Your words go to Claude.';
+  return '';
 }
 
 // ---------- the answer: one tap closes the night and shows past nights ----------
@@ -920,13 +1045,16 @@ function clipRow(n, c) {
   const busy = ui.uploading.has(c.id);
   const playing = ui.playing === c.id;
   return `<li class="clip" data-clip="${c.id}">
-    ${c.audio ? `<button class="play" data-act="clip-play" data-id="${c.id}" aria-label="${playing ? 'Stop' : 'Play'}">${icon(playing ? 'stop' : 'play', 'ic sm')}</button>` : '<span class="clip-pad"></span>'}
+    ${hasAudio(c) ? `<button class="play" data-act="clip-play" data-id="${c.id}" aria-label="${playing ? 'Stop' : 'Play'}">${icon(playing ? 'stop' : 'play', 'ic sm')}</button>` : '<span class="clip-pad"></span>'}
     <div class="clip-body">
       <span class="clip-time">${icon(c.kind === 'night' ? 'moon' : 'sun', 'ic xs')}${esc(clock(c.at))}</span>
       ${busy ? '<div class="loading tight"><div class="track-bar"></div><p>Transcribing</p></div>' : ''}
       ${!busy && c.text ? `<textarea class="clip-text" data-night="${n.id}" data-id="${c.id}" rows="${rowsFor(c.text)}" aria-label="Transcript">${esc(c.text)}</textarea>` : ''}
       ${!busy && c.text && c.by === 'phone' ? '<span class="source">Phone transcription</span>' : ''}
       ${c.stt === 'failed' && !busy ? `<button class="link" data-act="clip-retry" data-night="${n.id}" data-id="${c.id}">Transcribe again</button>` : ''}
+      ${held.has(c.id) ? `<p class="clip-warn">${ui.saveTried.has(c.id) ? 'Still not saved. Free some space on the phone, then try again.' : 'Not saved on this phone yet. It is kept until you close the app.'}</p>
+        <button class="btn second sm" data-act="clip-save" data-id="${c.id}">Save again</button>` : ''}
+      ${c.held && !held.has(c.id) && !c.audio ? '<p class="clip-warn">The phone could not save this audio.</p>' : ''}
     </div>
   </li>`;
 }
@@ -983,17 +1111,25 @@ function entryView(n) {
     ${noteView(n)}
     ${analysisView(n)}
     ${n.scene ? `<details class="scene-fold"><summary>${icon('chev', 'ic sm')} Scene</summary><p>${esc(n.scene)}</p></details>` : ''}
-    ${n.answer !== NONE || n.scene ? `<button class="btn second" data-act="again" data-id="${n.id}" style="margin-top:16px">${icon('again', 'ic sm')} Dream this again</button>` : ''}
+    ${n.answer !== NONE || n.scene ? `<button class="btn second again" data-act="again" data-id="${n.id}">${icon('again', 'ic sm')} Dream this again</button>` : ''}
   </div>`;
 }
 // A night closed with the close button, or left for 20 hours, has no answer
 // yet. It stays in the list so the question can still be answered there.
 const inJournal = (n) => hasContent(n) || Boolean(n.sleptAt && n !== currentNight());
+// Shown only in the session that found saved data it could not read.
+function storeNote() {
+  if (!opened.backup) return '';
+  const text = opened.canSave
+    ? 'Some saved nights could not be read by this version. A copy of them is kept on this phone.'
+    : 'Some saved nights could not be read, and this phone has no space for a copy. New changes are not saved, so nothing is lost.';
+  return `<p class="store-note" id="store-note">${text}</p>`;
+}
 function renderJournal() {
   const el = $('#journal');
   const all = store.nights.filter(inJournal);
   if (!all.length) {
-    el.innerHTML = `<div class="stack journal-empty" id="journal-empty">
+    el.innerHTML = `${storeNote()}<div class="stack journal-empty" id="journal-empty">
       <p>Your nights show here after you answer the morning question.</p>
       <button class="btn second" data-act="to-tonight">${icon('moon', 'ic sm')} Pick tonight's scene</button>
     </div>`;
@@ -1005,7 +1141,7 @@ function renderJournal() {
   const stats = [];
   if (hitRate !== null) stats.push(`<div class="panel"><p class="label">Hit rate</p><div class="figure" id="hit-rate">${Math.round(hitRate * 100)}%</div><div class="figure-sub">${nights} ${nights === 1 ? 'night' : 'nights'}</div></div>`);
   if (recurring.length) stats.push(`<div class="panel"><p class="label">Recurring</p><ul class="recur" id="recurring">${recurring.map(([t, k]) => `<li><span>${esc(t)}</span><b>${k}</b></li>`).join('')}</ul></div>`);
-  el.innerHTML = `${stats.length ? `<div class="stats">${stats.join('')}</div>` : ''}
+  el.innerHTML = `${storeNote()}${stats.length ? `<div class="stats">${stats.join('')}</div>` : ''}
     ${kept.length ? `<ul class="list${stats.length ? ' gap-lg' : ''}" id="dream-list">${kept.map((n) => nightRow(n, true)).join('')}</ul>` : ''}
     ${blank.length ? `<details class="scene-fold gap-lg" id="no-recall"${blank.some((n) => n.id === ui.openId) ? ' open' : ''}><summary>${icon('chev', 'ic sm')} No dream remembered</summary>
       <ul class="list">${blank.map((n) => nightRow(n, true)).join('')}</ul></details>` : ''}`;
@@ -1044,7 +1180,7 @@ function openSettings() {
     <div class="settings-row"><span class="name">Scene writing</span><span class="muted" id="ai-status">${writing}</span></div>
     <div class="settings-row"><span class="name">Transcription</span><span class="muted" id="stt-status">${stt}</span></div>
     <div class="settings-row"><span class="name">Pictures</span><span class="muted" id="pic-status">${pics}</span></div>
-    ${needPass ? `<div class="stack" style="padding:14px 0"><input type="password" id="pass" placeholder="Passcode" autocomplete="off" aria-label="Passcode"><button class="btn second" data-act="save-pass">Unlock</button></div>` : ''}
+    ${needPass ? `<div class="stack pass-box"><input type="password" id="pass" placeholder="Passcode" autocomplete="off" aria-label="Passcode"><button class="btn second" data-act="save-pass">Unlock</button></div>` : ''}
     <p>Your recordings and dreams stay on this phone. When transcription is on, each recording goes to ElevenLabs to become text. When scene writing is on, the words you write or say go to Claude to write the scene and read the dream. When you tap Make a picture, the words of that dream go to OpenAI, and the picture is kept on this phone. Visits and button taps are counted with Umami, without any dream text or audio.</p>
   </div>`;
   sheet.hidden = false;
@@ -1107,7 +1243,8 @@ document.addEventListener('click', (e) => {
     case 'night-rec': if (ui.rec) stopRec(); else startRec('night', id); break;
     case 'night-close': closeNight(); break;
     case 'cue-now': playCueNow(); break;
-    case 'sleep-resume': if (sleep?.hold && !ui.rec) resumeSleep(); else sleepAudio.play().catch(() => {}); break;
+    case 'clip-save': saveHeld(id).then(() => { ui.saveTried.add(id); paintAll(); }); break;
+    case 'sleep-resume': playNow(); break;
     case 'answer': if (ui.rec && ui.nightView === id) stopRec(); setAnswer(id, b.dataset.v); break;
     case 'note-rec': if (ui.rec) stopRec(); else startRec('note', id || null); break;
     case 'm-save': saveTyped(id); break;
@@ -1125,7 +1262,7 @@ document.addEventListener('click', (e) => {
       $('#delay').textContent = `${store.settings.delayMin} min`;
       break;
     }
-    case 'close-sheet': $('#sheet').hidden = true; break;
+    case 'close-sheet': $('#sheet').hidden = true; schedulePrebuild(); break;
     case 'save-pass': {
       store.settings.pass = $('#pass').value.trim();
       save();
@@ -1170,6 +1307,7 @@ function route() {
   const cur = currentNight();
   if (cur && ui.nightView !== cur.id) showNightView(cur.id);
   else if (!cur && ui.nightView) { stopSleep(); closeNightView(); go(ui.tab); }
+  if (cur && ui.nightView === cur.id && (!sleep || sleep.nightId !== cur.id)) rejoinNight(cur);
 }
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {

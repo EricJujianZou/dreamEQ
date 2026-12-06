@@ -10,12 +10,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, rm, readFile } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sleepPlan, parseWav, prepareWord, RATE } from '../web/sound.js';
 import { PRESETS } from '../web/presets.js';
+import { WEB_HEADERS } from '../server/parts.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP = path.resolve(HERE, '..');
@@ -31,6 +32,7 @@ const PORT_B = BASE + 1; // no keys
 const PORT_MOCK = BASE + 2;
 const PORT_C = BASE + 3; // keys, for the limits; no call reaches a provider
 const PORT_D = BASE + 4; // keys, DREAM_REQUIRE_PASS=1
+const PORT_E = BASE + 5; // its own word cache, capped at one file
 const PASS = 'testpass';
 const MOCK_TEXT = 'I was on the beach and my sister was there';
 const ANY_FORM = 'Any form counts: a picture, a sound, a feeling, or you just knew.';
@@ -110,6 +112,10 @@ const D = `http://127.0.0.1:${PORT_D}/dream/`;
 
 const browser = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', '--autoplay-policy=no-user-gesture-required'] });
 let failed = null;
+// Every page runs under the same security headers as production (F13). Any
+// line the browser logs about the policy fails the run at the end.
+const cspErrors = [];
+const watch = (c) => { c.on('console', (m) => { if (/Content Security Policy/i.test(m.text())) cspErrors.push(m.text().slice(0, 200)); }); return c; };
 // Rows in the clip store (voice clips and pictures) of one page.
 const idbAll = (pg) => pg.evaluate(() => new Promise((res, rej) => {
   const r = indexedDB.open('dream-clips', 1);
@@ -164,7 +170,15 @@ try {
   const hd = await (await fetch(`${D}api/health`)).json();
   assert.deepEqual([hd.stt, hd.pass], [true, false]);
   assert.equal((await (await fetch(`${D}api/health`, { headers: { 'x-dream-pass': PASS } })).json()).pass, true);
-  step('keyed routes need no passcode by default; DREAM_REQUIRE_PASS=1 brings back the 401');
+  // Ten wrong passcodes from one address stop the checks from it for the hour,
+  // on the health route too, so health cannot be used to guess.
+  const guesser = { 'x-forwarded-for': '203.0.113.9' };
+  for (let i = 0; i < 6; i++) assert.equal((await tiny(D, { ...guesser, 'x-dream-pass': `guess${i}` })).status, 401);
+  for (let i = 6; i < 10; i++) assert.equal((await (await fetch(`${D}api/health`, { headers: { ...guesser, 'x-dream-pass': `guess${i}` } })).json()).pass, false);
+  assert.equal((await tiny(D, { ...guesser, 'x-dream-pass': PASS })).status, 429, 'after 10 wrong passcodes the right one is refused too');
+  assert.equal((await (await fetch(`${D}api/health`, { headers: { ...guesser, 'x-dream-pass': PASS } })).json()).pass, false);
+  assert.equal((await tiny(D, { 'x-forwarded-for': '203.0.113.10', 'x-dream-pass': PASS })).status, 400, 'another address is not affected');
+  step('keyed routes need no passcode by default; DREAM_REQUIRE_PASS=1 brings back the 401, and 10 wrong passcodes (on any route, health too) lock that address out');
 
   // Per address: 20 keyed calls an hour, 5 of them pictures. The address comes
   // from X-Forwarded-For, as nginx sets it. A refused call does not count.
@@ -202,12 +216,25 @@ try {
   assert.equal(Buffer.from(await word.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
   step('scene, analyze, transcribe and picture answer 503 with no key; the word endpoint returns a WAV; the start log says if pictures are on');
 
+  // The word cache has a cap (F12): past it, a new word is still sent but not kept.
+  const dataE = await mkdtemp(path.join(os.tmpdir(), 'dream-e2e-words-'));
+  await startServer(PORT_E, { DREAM_DATA: dataE, DREAM_WORD_CACHE: '1' });
+  const E = `http://127.0.0.1:${PORT_E}/dream/`;
+  for (const w of ['the lake', 'the hill']) {
+    const r = await fetch(`${E}api/word?text=${encodeURIComponent(w)}`);
+    assert.equal(r.status, 200);
+    assert.equal(Buffer.from(await r.arrayBuffer()).toString('ascii', 0, 4), 'RIFF');
+  }
+  assert.equal((await readdir(path.join(dataE, 'words'))).length, 1, 'the word cache stops at its cap');
+  await rm(dataE, { recursive: true, force: true });
+  step('the word cache keeps at most DREAM_WORD_CACHE files and still answers past it');
+
   // ---------- Part 1: no keys, the phone fallbacks ----------
-  const ctx = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   // A stand-in for the phone's speech recognition, so the fallback text is predictable.
   await ctx.addInitScript(() => {
     class FakeSR {
-      start() { this.t = setTimeout(() => this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: 'I was walking by the sea' }], { isFinal: true })] }), 300); }
+      start() { window.__srStarts = (window.__srStarts || 0) + 1; this.t = setTimeout(() => this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: 'I was walking by the sea' }], { isFinal: true })] }), 300); }
       stop() { clearTimeout(this.t); setTimeout(() => this.onend?.(), 30); }
       abort() { this.stop(); }
     }
@@ -231,8 +258,20 @@ try {
     await page.locator(sel).click();
   };
 
-  await page.goto(B);
+  const fontHosts = [];
+  page.on('request', (r) => { if (/fonts\.(googleapis|gstatic)\.com/.test(r.url())) fontHosts.push(r.url()); });
+  const first = await page.goto(B);
   await page.waitForLoadState('networkidle');
+  // F13: the test server sends the production headers; nginx has the same list.
+  const conf = await readFile(path.join(APP, 'deploy/nginx-dream.conf'), 'utf8');
+  for (const [k, v] of Object.entries(WEB_HEADERS)) {
+    assert.equal(first.headers()[k], v, `the page is served with ${k}`);
+    assert.ok(conf.toLowerCase().includes(`add_header ${k} "${v}" always;`.toLowerCase()), `nginx sends the same ${k}`);
+  }
+  // F20: the fonts come from the app's own folder.
+  const fams = await page.evaluate(() => document.fonts.ready.then(() => [...new Set([...document.fonts].filter((f) => f.status === 'loaded').map((f) => f.family.replace(/"/g, '')))].sort()));
+  for (const f of ['Newsreader', 'Public Sans']) assert.ok(fams.includes(f), `${f} loads`);
+  assert.deepEqual(fontHosts, [], 'no request to Google Fonts');
   assert.equal(await page.locator('main textarea, main input').count(), 0, 'Tonight opens on a list, not a text box');
   assert.equal(await page.locator('#preset-scenes .pick').count(), 8);
   assert.equal(await page.locator('#dock').isVisible(), false);
@@ -258,6 +297,7 @@ try {
   // Night 1: one tap on a scene, one tap on Start sleep.
   await page.locator('[data-act="pick"][data-id="preset:sea"]').click();
   assert.ok(await page.locator('#dock [data-act="start"]').isVisible(), 'Start sleep shows after one tap');
+  assert.equal(await page.locator('.dock-note').count(), 0, 'with no keys nothing leaves the phone, so no line about it');
   await measure('Tonight with a scene picked');
   await page.locator('[data-act="rehearse"]').click();
   await until(async () => (await playing()).some((p) => p.startsWith('bed-audio')), 5000, 'rehearsal bed');
@@ -321,7 +361,9 @@ try {
   assert.equal(clips1.length, 1);
   assert.ok(clips1[0].size > 800, 'the clip audio is saved on the device');
   const c1 = (await store()).nights[0].clips[0];
-  assert.deepEqual([c1.kind, c1.text, c1.by, c1.audio], ['night', 'I was walking by the sea', 'phone', true]);
+  // F4: night clips are audio only, so the phone's speech recognition never starts in the night.
+  assert.deepEqual([c1.kind, c1.text, c1.by, c1.audio], ['night', '', '', true]);
+  assert.equal(await page.evaluate(() => window.__srStarts || 0), 0, 'no speech recognition for a night clip');
   step(`night capture saves the clip on the device (${clips1[0].size} bytes, ${clips1[0].mime}) and the track keeps playing`);
 
   // Play cue now moves the same track to its first cue.
@@ -352,14 +394,34 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'light');
   await page.locator('[data-act="pick"][data-id="preset:mountain"]').click();
   await page.locator('[data-act="start"]').click();
-  await page.reload();
-  await page.waitForLoadState('networkidle');
-  assert.ok(await sv.isVisible(), 'reopening during a night shows the sleep screen');
-  assert.equal(await state(), 'off');
+  await sleep(1500);
+  // F2: reopening puts the rebuilt track where the night clock says, it does
+  // not start the cues again from the first one.
+  const track1 = () => page.evaluate(() => { const a = document.querySelector('#sleep-audio'); return { at: a.currentTime, paused: a.paused, now: Date.now() }; });
+  const reopenAt = async (ago, what) => {
+    if (ago !== null) await page.evaluate((ms) => { const s = JSON.parse(localStorage.getItem('dream.v2')); s.nights[0].t0 = Date.now() - ms; localStorage.setItem('dream.v2', JSON.stringify(s)); }, ago);
+    const t0 = (await store()).nights[0].t0;
+    await page.reload();
+    await page.waitForLoadState('networkidle');
+    assert.ok(await sv.isVisible(), `${what}: reopening during a night shows the sleep screen`);
+    await until(async () => (await state()) === 'done' || !(await track1()).paused, 5000, `${what}: the track to play again`);
+    const t = await track1();
+    return { at: t.at, want: (t.now - t0) / 1000 };
+  };
+  const r1 = await reopenAt(null, 'just after Start');
+  assert.ok(Math.abs(r1.at - r1.want) < 0.75, `just after Start: the track is at ${r1.at.toFixed(2)} s, the night clock says ${r1.want.toFixed(2)} s`);
+  assert.equal(await state(), 'wait', 'before the first cue it still waits');
+  const r2 = await reopenAt(times[0] * 1000 + 6000, 'in the cues');
+  assert.ok(Math.abs(r2.at - r2.want) < 0.75, `in the cues: the track is at ${r2.at.toFixed(2)} s, the night clock says ${r2.want.toFixed(2)} s`);
+  assert.equal(await state(), 'cues');
+  await reopenAt(3600 * 1000, 'after the end');
+  assert.equal(await state(), 'done', 'past the end of the track the cues count as finished');
+  assert.deepEqual(await playing(), [], 'nothing plays late');
   assert.equal(await sv.locator('.ask-q').textContent(), 'Did the mountain show up?');
   await page.locator('[data-act="cue-now"]').click();
   await until(async () => (await state()) === 'cues', 5000, 'cues after a reload');
-  assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'Play cue now rebuilds the track after a reload');
+  assert.deepEqual(await playing(), ['sleep-audio:blob:'], 'Play cue now plays the rebuilt track');
+  step(`reopening during a night puts the track on the night clock (${r1.at.toFixed(1)} s before the first cue, ${r2.at.toFixed(1)} s in the cues), and past the end shows "Cues finished"`);
   await record('#sleep-view .nv-rec');
   await until(async () => (await page.locator('.nv-dots i').count()) === 1, 8000, 'the second fragment');
   await page.locator('[data-act="answer"][data-v="partly"]').click();
@@ -373,13 +435,15 @@ try {
   // The entry: fragment, optional typing and voice note, labelled local tags.
   await page.locator('#dream-list [data-act="open"]').first().click();
   assert.equal(await page.locator('.entry .clip').count(), 1);
-  assert.equal(await page.locator('.entry .clip .source').textContent(), 'Phone transcription');
+  assert.equal(await page.locator('.entry .clip .source').count(), 0, 'the night clip has no phone text');
   await page.locator('#m-text').fill('I climbed a mountain with my brother and felt calm');
   await page.locator('[data-act="m-save"]').click();
   await until(() => page.locator('.entry .tags').count(), 5000, 'tags');
   assert.ok((await page.locator('.entry').innerText()).includes('Keyword tags found on this phone, no AI'));
   await record('.entry .rec.sm');
   await until(async () => (await page.locator('.entry .clip').count()) === 2, 8000, 'the voice note clip');
+  await until(() => page.locator('.entry .clip .source').count(), 3000, 'phone text for the voice note');
+  assert.equal(await page.locator('.entry .clip .source').textContent(), 'Phone transcription', 'a voice note in the day still gets phone text');
   assert.ok(await page.locator('.entry [data-act="again"]').isVisible());
   // With no OpenAI key there is no picture button, and the words card still works.
   assert.equal(await page.locator('.entry [data-act="pic-make"]').count(), 0, 'no picture button when pictures are off');
@@ -449,7 +513,7 @@ try {
   await ctx.close();
 
   // ---------- Part 2: ElevenLabs speech to text through the server ----------
-  const ctx2 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx2 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   const p2 = await ctx2.newPage();
   p2.on('pageerror', (e) => errors.push(e.message));
   const store2 = () => p2.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')));
@@ -464,6 +528,19 @@ try {
   await p2.locator('#demo').check({ force: true });
   await p2.locator('[data-act="close-sheet"]').click();
   await p2.locator('[data-act="pick"][data-id="preset:forest"]').click();
+  // F9: what leaves the phone is said next to Start, in one line at 390px.
+  assert.equal(await p2.locator('.dock-note').innerText(), 'Recordings go to ElevenLabs for text.');
+  const noteBox = await p2.locator('.dock-note').boundingBox();
+  assert.ok(noteBox.height < 22 && noteBox.x >= 16 && noteBox.x + noteBox.width <= W - 16, `the line next to Start fits on one line (${Math.round(noteBox.width)}x${Math.round(noteBox.height)})`);
+  widths.push(['Dock with the upload line', await p2.evaluate(() => document.documentElement.scrollWidth)]);
+  const longest = await p2.evaluate(() => {
+    const p = Object.assign(document.createElement('p'), { className: 'dock-note', textContent: 'Recordings go to ElevenLabs, words to Claude.' });
+    document.querySelector('#dock').append(p);
+    const h = p.getBoundingClientRect().height;
+    p.remove();
+    return h;
+  });
+  assert.ok(longest < 22, 'the longest version of the line also fits on one line');
   await p2.locator('[data-act="start"]').click();
   await p2.locator('#sleep-view .nv-rec').click();
   await until(() => p2.locator('#sleep-view .nv-rec.on').count(), 5000, 'recording');
@@ -492,6 +569,8 @@ try {
   await p2.locator('#dream-list [data-act="open"]').first().click();
   assert.equal(await p2.locator('.entry .clip-text').inputValue(), MOCK_TEXT);
   assert.equal(await p2.locator('.entry .clip .source').count(), 0, 'no fallback label on ElevenLabs text');
+  assert.match(procs[0].log(), /api\/transcribe 502 upstream 500/, 'the log keeps the status numbers');
+  assert.doesNotMatch(procs[0].log(), /try later/, 'the provider error text stays out of the log');
   step(`a failed upload keeps the clip; after a reload it retries and ElevenLabs text arrives (mock saw model_id scribe_v3, file ${mockCalls[1].file}, xi-api-key)`);
 
   // ---------- Dream picture through the server, with a mock OpenAI ----------
@@ -570,7 +649,7 @@ try {
   // Stand-ins for iOS Safari: opening the microphone pauses the sleep track,
   // play() on the paused track is refused outside a tap and while the page is
   // hidden, and the 120 s clip limit is cut to 3 s so the test reaches it.
-  const ctx3 = await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] });
+  const ctx3 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
   await ctx3.addInitScript(() => {
     let inTap = false;
     window.addEventListener('click', (e) => { if (e.isTrusted) { inTap = true; setTimeout(() => { inTap = false; }, 0); } }, true);
@@ -592,10 +671,6 @@ try {
       if (window.__denyMic) { await new Promise((r) => setTimeout(r, 300)); throw new DOMException('denied', 'NotAllowedError'); }
       return gum(c);
     };
-    // Speech recognition that ends a set time after stop, so the recorder
-    // finishes closing at a known time.
-    window.__srEndMs = 800;
-    window.SpeechRecognition = class { start() {} stop() { setTimeout(() => this.onend?.(), window.__srEndMs); } abort() { this.stop(); } };
     // Optional: the track pauses again as the microphone closes, at once
     // ('now') or 300 ms later, after the resumed track has started ('later').
     window.__repause = '';
@@ -708,10 +783,11 @@ try {
   await p3.evaluate(() => { window.__denyMic = false; });
   await p3.locator('[data-act="cue-now"]').click();
   await until(async () => (await state3()) === 'cues', 3000, 'cues after Play cue now');
-  // 'now' closes the recorder at once, so its second resume runs before the
-  // late 'play' event of the cut-short resume; 'later' closes it after 800 ms.
+  // 'now' pauses as the microphone closes, which cuts the resume in the tap
+  // short; 'later' pauses 300 ms after, once the resumed track plays. The
+  // second resume waits 600 ms after the microphone is released for both.
   for (const mode of ['now', 'later']) {
-    await p3.evaluate((m) => { window.__repause = m; window.__srEndMs = m === 'now' ? 0 : 800; }, mode);
+    await p3.evaluate((m) => { window.__repause = m; }, mode);
     before = await startRec3();
     await sleep(1200);
     await p3.locator(rec3).click();
@@ -721,10 +797,93 @@ try {
     await p3.locator('.nv-anchor').click();
     await caughtUp(before, `a pause as the microphone closed (${mode})`);
   }
+  // 7. iOS closed the tab in the night (F2): reopening is not a tap, so the
+  // play is refused; the next tap resumes on the night clock.
+  const t0 = (await p3.evaluate(() => JSON.parse(localStorage.getItem('dream.v2')))).nights[0].t0;
+  await p3.reload();
+  await p3.waitForLoadState('networkidle');
+  await until(async () => (await state3()) === 'tap', 5000, '"Tap to resume cues" after reopening');
+  assert.deepEqual(await playing3(), [], 'nothing plays before the tap');
+  await sleep(500);
+  await p3.locator('.nv-anchor').click();
+  await until(async () => !(await track3()).paused, 3000, 'the track after the tap');
+  const t7 = await track3();
+  const want7 = (t7.now - t0) / 1000;
+  assert.ok(Math.abs(t7.at - want7) < 0.75, `after reopening: track at ${t7.at.toFixed(2)} s, the night clock says ${want7.toFixed(2)} s`);
   assert.equal(await p3.evaluate(() => window.__nudges), 0, 'nothing vibrates or notifies');
-  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes`);
+  step(`on iPhone rules the sleep track resumes after a tap (${at1.toFixed(1)} s), the clip limit (${at2.toFixed(1)} s), a locked phone (${at3.toFixed(1)} s) and a refused microphone (${at4.toFixed(1)} s), at the caught-up position; a refused play, or a second pause as the microphone closes, shows "Tap to resume cues" and the next tap resumes; after a reopen the tap resumes on the night clock (${t7.at.toFixed(1)} s)`);
   assert.deepEqual(errors, [], 'no page errors');
   await ctx3.close();
+
+  // ---------- Part 4: saved data this version cannot read (F3) ----------
+  const ctx4 = watch(await browser.newContext({ viewport: { width: W, height: 844 }, permissions: ['microphone'] }));
+  // Phone storage that refuses audio while __blockIdb is on, like a full phone.
+  await ctx4.addInitScript(() => {
+    window.__blockIdb = false;
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...a) {
+      if (window.__blockIdb) throw new DOMException('full', 'QuotaExceededError');
+      return put.apply(this, a);
+    };
+  });
+  const BROKEN = '{"v":2,"nights":[{"id":"n1","kind":"night","sleptAt":1'; // cut short
+  await ctx4.addInitScript((raw) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('dream.v2', raw); sessionStorage.setItem('seeded', '1'); } }, BROKEN);
+  const p4 = await ctx4.newPage();
+  p4.on('pageerror', (e) => errors.push(e.message));
+  await p4.goto(B);
+  await p4.waitForLoadState('networkidle');
+  await p4.locator('.tab[data-tab="journal"]').click();
+  await until(() => p4.locator('#store-note').count(), 3000, 'the note about unread data');
+  const noteW = await p4.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+  widths.push(['Journal, unread data note', noteW]);
+  assert.ok(noteW <= W, 'the note fits at 390px');
+  // A change that saves: dark mode on.
+  await p4.locator('#open-settings').click();
+  await p4.locator('#dark').check({ force: true });
+  await p4.locator('[data-act="close-sheet"]').click();
+  const kept4 = await p4.evaluate(() => {
+    const keys = Object.keys(localStorage).filter((k) => k.startsWith('dream.backup.'));
+    return { keys: keys.length, raw: keys.length ? localStorage.getItem(keys[0]) : '', now: JSON.parse(localStorage.getItem('dream.v2')) };
+  });
+  assert.equal(kept4.keys, 1, 'one backup copy');
+  assert.equal(kept4.raw, BROKEN, 'the backup holds the exact unread text');
+  assert.equal(kept4.now.settings.theme, 'dark', 'the app saves again after the copy is kept');
+  step('saved data the app cannot read is kept as a copy before the first save, and the Journal says so in one line (fits at 390px)');
+
+  // ---------- Part 5: the phone storage refuses a clip (F7) ----------
+  await p4.locator('.tab[data-tab="tonight"]').click();
+  await p4.locator('[data-act="pick"][data-id="preset:sea"]').click();
+  await p4.locator('[data-act="start"]').click();
+  await p4.evaluate(() => { window.__blockIdb = true; });
+  await p4.locator('#sleep-view .nv-rec').click();
+  await until(() => p4.locator('#sleep-view .nv-rec.on').count(), 5000, 'recording to start');
+  await sleep(2000);
+  await p4.locator('#sleep-view .nv-rec').click();
+  await until(() => p4.locator('.nv-dots i').count(), 8000, 'the clip dot');
+  assert.match(await p4.locator('#sleep-view .nv-note').innerText(), /not saved on the phone yet/, 'the sleep screen says the clip is not saved');
+  await p4.locator('[data-act="answer"][data-v="yes"]').click();
+  await p4.locator('#dream-list [data-act="open"]').first().click();
+  const row5 = p4.locator('.entry .clip').first();
+  assert.equal(await row5.locator('[data-act="clip-play"]').count(), 1, 'the held clip still plays');
+  assert.match(await row5.locator('.clip-warn').innerText(), /Not saved on this phone yet/);
+  const w5 = await p4.evaluate(() => Math.max(document.documentElement.scrollWidth, document.body.scrollWidth));
+  widths.push(['Journal entry, clip not saved', w5]);
+  assert.ok(w5 <= W, 'the unsaved clip row fits at 390px');
+  await row5.locator('[data-act="clip-save"]').click();
+  await until(async () => /Still not saved/.test(await row5.locator('.clip-warn').innerText()), 3000, 'the second refusal line');
+  await p4.evaluate(() => { window.__blockIdb = false; });
+  await row5.locator('[data-act="clip-save"]').click();
+  await until(async () => (await row5.locator('.clip-warn').count()) === 0, 3000, 'the clip to be saved');
+  const saved5 = await idbAll(p4);
+  assert.equal(saved5.length, 1, 'Save again keeps the audio on the phone');
+  assert.ok(saved5[0].size > 800);
+  const c5 = JSON.parse(await p4.evaluate(() => localStorage.getItem('dream.v2'))).nights[0].clips[0];
+  assert.deepEqual([c5.audio, c5.held], [true, false]);
+  step(`when the phone storage refuses a clip, the audio stays in memory and plays, the screen says it is not saved, and Save again keeps it (${saved5[0].size} bytes)`);
+  assert.deepEqual(errors, [], 'no page errors');
+  await ctx4.close();
+  assert.deepEqual(cspErrors, [], 'no part of the app is blocked by the security policy');
+  step(`every page runs under the production security headers with nothing blocked, and the fonts load from the app (${fams.join(', ')})`);
 } catch (err) {
   failed = err;
 } finally {

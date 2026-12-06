@@ -1,7 +1,8 @@
 // One recorder for the night clips, the morning voice note and the scene
 // detail. MediaRecorder keeps the audio. When the server has no speech to text
 // key, the browser's own speech recognition runs at the same time as a
-// fallback, so there is still some text.
+// fallback, so there is still some text. The caller never asks for it for a
+// night clip: it can show a permission prompt or play a tone.
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition || null;
 
 export const canRecord = Boolean(navigator.mediaDevices?.getUserMedia && window.MediaRecorder);
