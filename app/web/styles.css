@@ -318,7 +318,8 @@ textarea::placeholder, input::placeholder { color: var(--ink-3); }
   background: var(--ground); border-top: 1px solid var(--line);
 }
 .dock .btn { min-height: 54px; padding: 0 12px; }
-body.has-dock main { padding-bottom: calc(var(--tabs) + 110px + env(safe-area-inset-bottom)); }
+.dock-note { grid-column: 1 / -1; margin: -2px 0 0; font-size: 13px; line-height: 1.35; color: var(--ink-2); text-align: center; }
+body.has-dock main { padding-bottom: calc(var(--tabs) + 134px + env(safe-area-inset-bottom)); }
 
 /* Journal */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }

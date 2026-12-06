@@ -976,7 +976,16 @@ function renderDock() {
   document.body.classList.toggle('has-dock', show);
   if (!show) { d.innerHTML = ''; return; }
   d.innerHTML = `<button class="btn second" data-act="rehearse">${icon(ui.rehearsing ? 'stop' : 'play', 'ic sm')}<span>${ui.rehearsing ? 'Stop' : 'Rehearse'}</span></button>
-    <button class="btn primary" data-act="start">${icon('moon', 'ic sm')} Start sleep</button>`;
+    <button class="btn primary" data-act="start">${icon('moon', 'ic sm')} Start sleep</button>
+    ${sendsNote() ? `<p class="dock-note">${sendsNote()}</p>` : ''}`;
+}
+// What leaves the phone tonight, next to Start (the full text is in Settings).
+// Nothing leaves it when neither service is on, so then there is no line.
+function sendsNote() {
+  if (ui.stt && ui.ai) return 'Recordings go to ElevenLabs, words to Claude.';
+  if (ui.stt) return 'Recordings go to ElevenLabs for text.';
+  if (ui.ai) return 'Your words go to Claude.';
+  return '';
 }
 
 // ---------- the answer: one tap closes the night and shows past nights ----------

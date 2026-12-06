@@ -297,6 +297,7 @@ try {
   // Night 1: one tap on a scene, one tap on Start sleep.
   await page.locator('[data-act="pick"][data-id="preset:sea"]').click();
   assert.ok(await page.locator('#dock [data-act="start"]').isVisible(), 'Start sleep shows after one tap');
+  assert.equal(await page.locator('.dock-note').count(), 0, 'with no keys nothing leaves the phone, so no line about it');
   await measure('Tonight with a scene picked');
   await page.locator('[data-act="rehearse"]').click();
   await until(async () => (await playing()).some((p) => p.startsWith('bed-audio')), 5000, 'rehearsal bed');
@@ -527,6 +528,19 @@ try {
   await p2.locator('#demo').check({ force: true });
   await p2.locator('[data-act="close-sheet"]').click();
   await p2.locator('[data-act="pick"][data-id="preset:forest"]').click();
+  // F9: what leaves the phone is said next to Start, in one line at 390px.
+  assert.equal(await p2.locator('.dock-note').innerText(), 'Recordings go to ElevenLabs for text.');
+  const noteBox = await p2.locator('.dock-note').boundingBox();
+  assert.ok(noteBox.height < 22 && noteBox.x >= 16 && noteBox.x + noteBox.width <= W - 16, `the line next to Start fits on one line (${Math.round(noteBox.width)}x${Math.round(noteBox.height)})`);
+  widths.push(['Dock with the upload line', await p2.evaluate(() => document.documentElement.scrollWidth)]);
+  const longest = await p2.evaluate(() => {
+    const p = Object.assign(document.createElement('p'), { className: 'dock-note', textContent: 'Recordings go to ElevenLabs, words to Claude.' });
+    document.querySelector('#dock').append(p);
+    const h = p.getBoundingClientRect().height;
+    p.remove();
+    return h;
+  });
+  assert.ok(longest < 22, 'the longest version of the line also fits on one line');
   await p2.locator('[data-act="start"]').click();
   await p2.locator('#sleep-view .nv-rec').click();
   await until(() => p2.locator('#sleep-view .nv-rec.on').count(), 5000, 'recording');
