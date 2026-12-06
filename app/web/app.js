@@ -680,7 +680,9 @@ async function startRec(target, nightId = null) {
   try {
     rec.handle = await startRecorder({
       maxSec: MAX_CLIP,
-      dictate: !ui.stt && canDictate,
+      // Night clips are audio only: the phone's speech recognition can ask for
+      // permission or play a start tone, and nothing may wake the user.
+      dictate: target !== 'night' && !ui.stt && canDictate,
       onText: (t) => { if (target === 'detail') { const el = $('#b-detail'); if (el) el.value = `${rec.base} ${t}`.trim(); } },
       onLimit: () => { if (ui.rec === rec) stopRec(); },
     });
@@ -718,7 +720,9 @@ function stopRec() {
   paintAll();
   // Once more after the microphone is fully released, in case iOS paused the
   // track again while it closed. Nothing happens when the track is playing.
-  pending.then((out) => {
+  // A short wait lets that pause land first.
+  pending.then(async (out) => {
+    await new Promise((r) => setTimeout(r, 600));
     if (hold && sleep === s && !s.hold && !s.done && sleepAudio.paused) s.hold = hold;
     resumeSleep();
     return keepClip(rec, out);

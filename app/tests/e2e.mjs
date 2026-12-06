@@ -207,7 +207,7 @@ try {
   // A stand-in for the phone's speech recognition, so the fallback text is predictable.
   await ctx.addInitScript(() => {
     class FakeSR {
-      start() { this.t = setTimeout(() => this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: 'I was walking by the sea' }], { isFinal: true })] }), 300); }
+      start() { window.__srStarts = (window.__srStarts || 0) + 1; this.t = setTimeout(() => this.onresult?.({ resultIndex: 0, results: [Object.assign([{ transcript: 'I was walking by the sea' }], { isFinal: true })] }), 300); }
       stop() { clearTimeout(this.t); setTimeout(() => this.onend?.(), 30); }
       abort() { this.stop(); }
     }
@@ -321,7 +321,9 @@ try {
   assert.equal(clips1.length, 1);
   assert.ok(clips1[0].size > 800, 'the clip audio is saved on the device');
   const c1 = (await store()).nights[0].clips[0];
-  assert.deepEqual([c1.kind, c1.text, c1.by, c1.audio], ['night', 'I was walking by the sea', 'phone', true]);
+  // F4: night clips are audio only, so the phone's speech recognition never starts in the night.
+  assert.deepEqual([c1.kind, c1.text, c1.by, c1.audio], ['night', '', '', true]);
+  assert.equal(await page.evaluate(() => window.__srStarts || 0), 0, 'no speech recognition for a night clip');
   step(`night capture saves the clip on the device (${clips1[0].size} bytes, ${clips1[0].mime}) and the track keeps playing`);
 
   // Play cue now moves the same track to its first cue.
@@ -393,13 +395,15 @@ try {
   // The entry: fragment, optional typing and voice note, labelled local tags.
   await page.locator('#dream-list [data-act="open"]').first().click();
   assert.equal(await page.locator('.entry .clip').count(), 1);
-  assert.equal(await page.locator('.entry .clip .source').textContent(), 'Phone transcription');
+  assert.equal(await page.locator('.entry .clip .source').count(), 0, 'the night clip has no phone text');
   await page.locator('#m-text').fill('I climbed a mountain with my brother and felt calm');
   await page.locator('[data-act="m-save"]').click();
   await until(() => page.locator('.entry .tags').count(), 5000, 'tags');
   assert.ok((await page.locator('.entry').innerText()).includes('Keyword tags found on this phone, no AI'));
   await record('.entry .rec.sm');
   await until(async () => (await page.locator('.entry .clip').count()) === 2, 8000, 'the voice note clip');
+  await until(() => page.locator('.entry .clip .source').count(), 3000, 'phone text for the voice note');
+  assert.equal(await page.locator('.entry .clip .source').textContent(), 'Phone transcription', 'a voice note in the day still gets phone text');
   assert.ok(await page.locator('.entry [data-act="again"]').isVisible());
   // With no OpenAI key there is no picture button, and the words card still works.
   assert.equal(await page.locator('.entry [data-act="pic-make"]').count(), 0, 'no picture button when pictures are off');
@@ -612,10 +616,6 @@ try {
       if (window.__denyMic) { await new Promise((r) => setTimeout(r, 300)); throw new DOMException('denied', 'NotAllowedError'); }
       return gum(c);
     };
-    // Speech recognition that ends a set time after stop, so the recorder
-    // finishes closing at a known time.
-    window.__srEndMs = 800;
-    window.SpeechRecognition = class { start() {} stop() { setTimeout(() => this.onend?.(), window.__srEndMs); } abort() { this.stop(); } };
     // Optional: the track pauses again as the microphone closes, at once
     // ('now') or 300 ms later, after the resumed track has started ('later').
     window.__repause = '';
@@ -728,10 +728,11 @@ try {
   await p3.evaluate(() => { window.__denyMic = false; });
   await p3.locator('[data-act="cue-now"]').click();
   await until(async () => (await state3()) === 'cues', 3000, 'cues after Play cue now');
-  // 'now' closes the recorder at once, so its second resume runs before the
-  // late 'play' event of the cut-short resume; 'later' closes it after 800 ms.
+  // 'now' pauses as the microphone closes, which cuts the resume in the tap
+  // short; 'later' pauses 300 ms after, once the resumed track plays. The
+  // second resume waits 600 ms after the microphone is released for both.
   for (const mode of ['now', 'later']) {
-    await p3.evaluate((m) => { window.__repause = m; window.__srEndMs = m === 'now' ? 0 : 800; }, mode);
+    await p3.evaluate((m) => { window.__repause = m; }, mode);
     before = await startRec3();
     await sleep(1200);
     await p3.locator(rec3).click();
